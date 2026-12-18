@@ -1,6 +1,7 @@
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx942' --convert-triton-amdgpu-to-llvm=gfx-arch=gfx942 --convert-builtin-func-to-llvm | FileCheck %s --enable-var-scope --check-prefixes=CHECK,GFX9,COMMON
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx950' --convert-triton-amdgpu-to-llvm=gfx-arch=gfx950 | FileCheck %s --enable-var-scope --check-prefixes=GFX950,GFX9,COMMON
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx1250' --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s --enable-var-scope --check-prefixes=GFX1250,COMMON
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize --cse | mlir-translate --split-input-file --mlir-to-llvmir | FileCheck %s --enable-var-scope --check-prefix=PADDED
 
 // COMMON-DAG: [[$LOCAL_MMRA_TAG:#[A-Za-z0-9_]+]] = #llvm.mmra_tag<"amdgpu-synchronize-as":"local">
 // COMMON-DAG: [[$GLOBAL_MMRA_TAG:#[A-Za-z0-9_]+]] = #llvm.mmra_tag<"amdgpu-synchronize-as":"global">
@@ -948,6 +949,27 @@ module attributes {"ttg.target" = "hip:gfx942", "ttg.num-ctas" = 1 : i32, "ttg.n
     // CHECK-COUNT-2: llvm.store {{.*}} : vector<4xf16>, !llvm.ptr<3>
     // CHECK-NOT: llvm.store
     ttg.local_store %2, %1 : tensor<16x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> -> !ttg.memdesc<16x32xf16, #shared, #smem, mutable, 32x32>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.padded_shared<[32:+16] {order = [1, 0], shape = [128, 32]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32} {
+  // Both asm ops must receive the address of [32, 16]: (32 * (32 + 16) + 16) * 2 bytes.
+  // PADDED-LABEL: @inline_asm_padded_subslice(
+  // PADDED-SAME: ptr addrspace(3) [[SMEM:%[^,]+]],
+  // PADDED: [[BASE:%.*]] = ptrtoint ptr addrspace(3) [[SMEM]] to i32
+  // PADDED: [[ADDR:%.*]] = add{{( nuw| nsw)*}} i32 3104, [[BASE]]{{(,|$)}}
+  // PADDED: [[MASKED:%.*]] = and i32 [[ADDR]], 16777215{{(,|$)}}
+  // PADDED-COUNT-2: call i32 asm sideeffect {{.*}}(i32 [[MASKED]])
+  tt.func private @inline_asm_padded_subslice() {
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<128x32xf16, #shared, #smem, mutable>
+    %view = ttg.memdesc_subslice %alloc[32, 16] : !ttg.memdesc<128x32xf16, #shared, #smem, mutable> -> !ttg.memdesc<32x16xf16, #shared, #smem, mutable, 128x32>
+    %a = ttg.inline_asm "v_mov_b32 $0, $1" {constraints = "=v,v", pure = false} %view : (!ttg.memdesc<32x16xf16, #shared, #smem, mutable, 128x32>) -> i32
+    %b = tt.elementwise_inline_asm "v_mov_b32 $0, $1" {constraints = "=v,v", packed_element = 1 : i32, pure = false} %view : !ttg.memdesc<32x16xf16, #shared, #smem, mutable, 128x32> -> i32
     tt.return
   }
 }

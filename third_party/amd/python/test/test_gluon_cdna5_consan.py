@@ -214,6 +214,12 @@ def test_aliasing_shared_visibility(MISSING_BAR, OVERLAP):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+def test_padded_shared_dynamic_subslice():
+    stderr = _run_consan_subprocess("padded_shared_dynamic_subslice")
+    assert not stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("MISSING_BAR", ["none", "1", "2"])
 def test_ws_two_loads_two_bars(MISSING_BAR):
     """

@@ -1,5 +1,6 @@
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --convert-triton-gpu-to-llvm | FileCheck %s --dump-input-context 20 --implicit-check-not=tti.
 // RUN: split-file %s %t
+// RUN: triton-opt %t/padded-memdesc.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | mlir-translate --mlir-to-llvmir | FileCheck %s --enable-var-scope --check-prefix=PADDED
 // RUN: triton-opt %t/region-simplification.mlir --convert-nv-gpu-to-llvm | FileCheck %s --check-prefix=MERGED
 // RUN: triton-opt %t/region-simplification.mlir --convert-nv-gpu-to-llvm=consan | FileCheck %s --check-prefix=NORMAL
 // RUN: triton-opt %t/region-simplification.mlir --convert-triton-gpu-to-llvm | FileCheck %s --check-prefix=MERGED
@@ -229,6 +230,31 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %zero = arith.constant 0 : i32
     %tile = tti.experimental_local_load_tile %src[%i, %zero] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<64x32xi16, #tile>
     tt.return %tile : tensor<64x32xi16, #tile>
+  }
+}
+
+// -----
+
+//--- padded-memdesc.mlir
+
+#shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [16, 16]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 1 : i32, ttg.target = "cuda:90"} {
+  // At [8, 8], four padding gaps add 16 elements to the logical offset of 136.
+  // The address is (136 + 16) * 4 = 608 bytes past the selected page's base.
+  // PADDED-LABEL: @padded_memdesc_to_i32(
+  // PADDED-SAME: ptr addrspace(3) [[SMEM:%[^,]+]],
+  // PADDED: [[PAGE:%.*]] = getelementptr {{.*}}float, ptr addrspace(3) [[SMEM]], i32 %
+  // PADDED: [[BASE:%.*]] = ptrtoint ptr addrspace(3) [[PAGE]] to i32
+  // PADDED: [[ADDR:%.*]] = add{{( nuw| nsw)*}} i32 608, [[BASE]]{{(,|$)}}
+  // PADDED: [[MASKED:%.*]] = and i32 [[ADDR]], 16777215{{(,|$)}}
+  // PADDED: ret i32 [[MASKED]]{{(,|$)}}
+  tt.func private @padded_memdesc_to_i32(%idx: i32) -> i32 {
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf32, #shared, #smem, mutable>
+    %page = ttg.memdesc_index %alloc[%idx] : !ttg.memdesc<2x16x16xf32, #shared, #smem, mutable> -> !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+    %view = ttg.memdesc_subslice %page[8, 8] : !ttg.memdesc<16x16xf32, #shared, #smem, mutable> -> !ttg.memdesc<8x8xf32, #shared, #smem, mutable, 16x16>
+    %addr = tti.experimental_memdesc_to_i32 %view : !ttg.memdesc<8x8xf32, #shared, #smem, mutable, 16x16>
+    tt.return %addr : i32
   }
 }
 

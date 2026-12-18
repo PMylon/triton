@@ -53,8 +53,12 @@ Value triton::getMemDescAddress(RewriterBase &rewriter, Location loc,
   Type elemTy = typeConverter->convertType(type.getElementType());
   auto object =
       LLVM::getSharedMemoryObjectFromStruct(loc, lowered, elemTy, rewriter);
+  auto bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
+  auto paddingShifts = getPaddedSharedShifts(type.getEncoding(), bitwidth,
+                                             /*offsetInBytes=*/false);
   auto offset = object.getShmemOffset(loc, rewriter, type);
-  offset = b.mul(offset, b.i32_val(getIntOrFloatOrPtrBitWidth(elemTy) / 8));
+  offset = applyPadding(loc, rewriter, offset, paddingShifts);
+  offset = b.mul(offset, b.i32_val(bitwidth / 8));
   // Strip the cluster CTA index from shared addresses.
   return b.and_(b.add(offset, b.ptrtoint(i32Ty, object.getBase())),
                 b.i32_val((1u << 24) - 1));

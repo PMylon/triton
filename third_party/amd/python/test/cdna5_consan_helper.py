@@ -248,6 +248,32 @@ def aliasing_shared_visibility():
     kernel[(1, )](MISSING_BAR=MISSING_BAR, OVERLAP=OVERLAP, num_warps=4)
 
 
+def padded_shared_dynamic_subslice():
+
+    @gluon.jit
+    def kernel(src, index_ptr, dst):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [4, 8], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.PaddedSharedLayout.with_identity_for([[32, 16]], [128, 32], [1, 0])
+        buf = ttgl.allocate_shared_memory(ttgl.float16, [2, 128, 32], shared)
+        rows = ttgl.arange(0, 128, ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))
+        for page in ttgl.static_range(2):
+            offsets = (page * 128 + rows[:, None]) * 32 + cols[None, :]
+            buf.index(page).store(ttgl.load(src + offsets))
+
+        i = ttgl.load(index_ptr)
+        tile = buf.index(i).slice(32, 32, 0).load(layout)
+        out_rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))
+        ttgl.store(dst + out_rows[:, None] * 32 + cols[None, :], tile)
+
+    data = torch.randn((2, 128, 32), dtype=torch.float16)
+    index = torch.tensor([1], device="cuda", dtype=torch.int32)
+    output = torch.empty((32, 32), device="cuda", dtype=torch.float16)
+    compiled = kernel[(1, )](data.cuda(), index, output, num_warps=4)
+    assert compiled.metadata.profile_scratch_size > 0
+    torch.testing.assert_close(output.cpu(), data[1, 32:64], rtol=0, atol=0)
+
+
 def ws_two_loads_two_bars():
     MISSING_BAR = sys.argv[2]
     XBLOCK_C: ttgl.constexpr = ttgl.constexpr(XBLOCK)
@@ -1484,6 +1510,7 @@ if __name__ == "__main__":
     }
     tests["barrier_storage_lifetime"] = barrier_storage_lifetime
     tests["barrier_storage_pending_completion"] = barrier_storage_pending_completion
+    tests["padded_shared_dynamic_subslice"] = padded_shared_dynamic_subslice
     tests["async_wait_count_bounds"] = async_wait_count_bounds
     tests["async_wait_uncommitted"] = async_wait_uncommitted
     tests["async_copy_load_store"] = async_copy_load_store
