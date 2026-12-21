@@ -500,6 +500,55 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
+// Row bit 128 selects the CTA, so neither a warp nor a register basis may set
+// it.
+#idx_warp = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [64]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [128]], block = [[128]]}>
+#idx_reg = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [128]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [64]], block = [[128]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_gather_invalid_warp_selects_cta(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx_warp>
+  ) {
+    // expected-error @+1 {{TDM gather index layout must not use register or warp bases to select the CTA that owns a row}}
+    %token = amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<256xi32, #idx_warp>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
+    tt.return
+  }
+
+  tt.func @tdm_gather_invalid_register_selects_cta(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx_reg>
+  ) {
+    // expected-error @+1 {{TDM gather index layout must not use register or warp bases to select the CTA that owns a row}}
+    %token = amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<256xi32, #idx_reg>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
+    tt.return
+  }
+}
+
+// -----
+
+// The first block basis splits columns, and the second one selects the CTA that
+// owns row 128, which warp basis 128 must not set.
+#idx = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [64]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [128]], block = [[0], [128]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1], [1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_gather_invalid_warp_selects_cta_2d_split(
+    %tensorDesc: !tt.tensordesc<256x128xf16>,
+    %memDesc: !ttg.memdesc<256x128xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx>
+  ) {
+    // expected-error @+1 {{TDM gather index layout must not use register or warp bases to select the CTA that owns a row}}
+    %token = amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<256xi32, #idx>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x128xf16>
+    tt.return
+  }
+}
+
+// -----
+
 // Scatter with padded shared layout where padding interval != innermost block dimension.
 #shared_scatter_32 = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [8, 64]}>
 // Scatter with two padding intervals (only single interval is supported).
@@ -615,6 +664,36 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   ) {
     // expected-error @+1 {{TDM scatter index and shared encoding must have the same block basis for the row dimension}}
     amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<8xi32, #idx>, !ttg.memdesc<8x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<8x64xf16>
+    tt.return
+  }
+}
+
+// -----
+
+// Row bit 128 selects the CTA, so no warp basis may set it. Warp basis 144
+// isn't equal to the block basis but still sets bit 128, so it is rejected too.
+#idx_warp = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [64]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [128]], block = [[128]]}>
+#idx_mixed = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [64]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [144]], block = [[128]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @scatter_warp_selects_cta(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx_warp>
+  ) {
+    // expected-error @+1 {{TDM scatter index layout must not use register or warp bases to select the CTA that owns a row}}
+    amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<256xi32, #idx_warp>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
+    tt.return
+  }
+
+  tt.func public @scatter_mixed_warp_basis_selects_cta(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx_mixed>
+  ) {
+    // expected-error @+1 {{TDM scatter index layout must not use register or warp bases to select the CTA that owns a row}}
+    amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<256xi32, #idx_mixed>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
     tt.return
   }
 }

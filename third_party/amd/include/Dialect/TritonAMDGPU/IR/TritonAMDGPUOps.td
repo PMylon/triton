@@ -1280,6 +1280,8 @@ def AsyncTDMScatterOp : TT_AMDGPU_Op<"async_tdm_scatter", [
     warps may handle different rows. Each CTA only writes the part of the source held in
     its own LDS, so the dst_row_indices must be distributed across CTAs the same way as
     the source rows (the block bases of both layouts must have the same dim0 components).
+    The register and warp bases of the dst_row_indices layout must not set the dim0 bits
+    that select the CTA.
     If the source is split across CTAs along columns, those CTAs write to the same rows
     and must hold the same indices.
     `cachePolicy` and `scope` set the cache hints and coherence scope of the
@@ -1339,6 +1341,13 @@ def AsyncTDMGatherOp : TT_AMDGPU_Op<"async_tdm_gather", [
     (global offset / column via add_offsets, bounds, pred); this op only supplies the
     per-instruction row slices (src_row_indices) and the LDS destination, and inherits
     `pred` from the descriptor.
+
+    The src_row_indices must be broadcast across the lanes of a warp, since the TDM
+    instruction reads them from SGPRs. Each CTA only fills the part of the destination
+    held in its own LDS, so the src_row_indices must be distributed across CTAs the same
+    way as the destination rows (the block bases of both layouts must have the same dim0
+    components). The register and warp bases of the src_row_indices layout must not set
+    the dim0 bits that select the CTA.
     `cachePolicy` and `scope` set the cache hints and coherence scope of the
     access like they do for buffer ops.
   }];

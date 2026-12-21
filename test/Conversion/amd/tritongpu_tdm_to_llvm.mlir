@@ -387,6 +387,49 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// Multi-CTA gather with warp basis 80 = 64 ^ 16, which keeps every warp's rows
+// in its own CTA: each warp issues its 32 rows as 4 instructions of 8 rows.
+#idx = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [80]], block = [[128]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_gather_multi_cta_generic_warp_basis
+  // CHECK-COUNT-4: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+  tt.func public @tdm_gather_multi_cta_generic_warp_basis(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx>
+  ) {
+    %token = amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<256xi32, #idx>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
+    tt.return
+  }
+}
+
+// -----
+
+// Multi-CTA scatter with a repeated warp basis: warps 2 and 3 cover the same
+// rows as warps 1 and 0 and are predicated off. Each warp scatters its 64 rows
+// with 8 instructions of 8 rows.
+#idx = #ttg.generic_linear<{register = [[1], [2], [4], [8], [32], [64]], lane = [[0], [0], [0], [0], [0]], warp = [[16], [16]], block = [[128]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_scatter_multi_cta_repeated_warp_basis
+  // CHECK-COUNT-8: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_scatter_multi_cta_repeated_warp_basis(
+    %tensorDesc: !tt.tensordesc<256x64xf16>,
+    %memDesc: !ttg.memdesc<256x64xf16, #shared, #smem, mutable>,
+    %row_indices: tensor<256xi32, #idx>
+  ) {
+    amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<256xi32, #idx>, !ttg.memdesc<256x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<256x64xf16>
+    tt.return
+  }
+}
+
+// -----
+
 #shared_5d = #ttg.padded_shared<[16:+4] {order = [4, 3, 2, 1, 0], shape = [8, 8, 8, 16, 16]}>
 #smem_5d = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {

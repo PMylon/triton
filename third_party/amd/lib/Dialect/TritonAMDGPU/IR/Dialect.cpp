@@ -529,7 +529,9 @@ LogicalResult verifyTDMGatherScatterLayout(Operation *op,
     return success();
 
   auto indexLL = triton::gpu::toLinearLayout(indexTy);
+  auto kRegister = StringAttr::get(op->getContext(), "register");
   auto kLane = StringAttr::get(op->getContext(), "lane");
+  auto kWarp = StringAttr::get(op->getContext(), "warp");
   auto kBlock = StringAttr::get(op->getContext(), "block");
   auto freeVarMasks = indexLL.getFreeVariableMasks();
   unsigned laneFreeMask = freeVarMasks.lookup(kLane);
@@ -562,6 +564,14 @@ LogicalResult verifyTDMGatherScatterLayout(Operation *op,
              << opName
              << " index and shared encoding must have the same block basis "
                 "for the row dimension";
+    // Each CTA only accesses its own LDS, so register and warp bases must not
+    // set the row bits that select the CTA.
+    if (getOutputBasisMask(indexLL, {kBlock}, kDim0) &
+        getOutputBasisMask(indexLL, {kRegister, kWarp}, kDim0))
+      return op->emitOpError("TDM ")
+             << opName
+             << " index layout must not use register or warp bases to select "
+                "the CTA that owns a row";
   }
 
   return success();
