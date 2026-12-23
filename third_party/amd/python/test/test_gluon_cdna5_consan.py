@@ -450,6 +450,65 @@ def test_async_copy_load_store(mode, message):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("release", [False, True])
+@pytest.mark.parametrize("acquire_first", [False, True])
+@pytest.mark.parametrize("mode", ["store", "tdm"])
+def test_ws_async_copy_overwrite(mode, acquire_first, release):
+    """
+    One partition writes to a shared-memory tile and signals a barrier.
+    It then overwrites the tile with an async load.
+
+    Another partition waits on the first barrier before reading the tile.
+    This is not enough, since the barrier only covers the first write.
+    To safely read the new data, it must also wait on a second barrier
+    signaled after the async load completes.
+    """
+    stderr = _run_consan_subprocess("ws_async_copy_overwrite", mode, release, acquire_first)
+    if release:
+        assert not stderr, stderr
+    else:
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize(
+    ("mode", "release"),
+    [
+        ("tdm", False),
+        ("tdm", True),
+        ("local_store", False),
+        ("local_store", True),
+        ("second_store", False),
+        ("second_store", True),
+        ("second_store_acquired", False),
+        ("second_store_acquired", True),
+        ("early_release", False),
+        ("uncommitted", False),
+        ("partial_wait", False),
+        ("pending", False),
+        ("same_partition", False),
+    ],
+)
+def test_ws_async_store_overwrite(mode, release):
+    """
+    An async store reads from a shared-memory tile. The partition that issued
+    the store can safely overwrite the tile after waiting for the store to
+    complete.
+
+    If another partition wants to overwrite the tile, the first partition must
+    signal a barrier after the wait. The other partition must wait on that
+    barrier before overwriting the tile.
+    """
+    stderr = _run_consan_subprocess("ws_async_store_overwrite", mode, release)
+    if release or mode == "same_partition":
+        assert not stderr, stderr
+    elif mode == "pending":
+        assert "Accessing buffer with pending access. Pending access type: async_copy_shared_to_global" in stderr, stderr
+    else:
+        assert "Buffer being accessed has outstanding reads" in stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize(
     ("mode", "num_warps", "message"),
     [

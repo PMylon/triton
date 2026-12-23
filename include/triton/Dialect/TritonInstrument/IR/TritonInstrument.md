@@ -357,6 +357,10 @@ outstanding, to cleared by a wait. Waiting clears accesses older than the
 pending-count threshold and transfers the corresponding read and/or write
 visibility to the waiting thread's peer mask.
 
+Issuing an async copy first checks its destination for conflicts, then clears
+the visibility of earlier accesses to it. A barrier arrive that precedes the
+copy therefore does not make the copied data visible to its waiters.
+
 Before shared-memory reads and writes, ConSan checks target-defined outstanding
 commit kinds. The check inspects all CTA/state-lane rows selected by the
 access's exact overlap mask and can exclude the caller's own base-thread column

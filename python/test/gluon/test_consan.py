@@ -4351,6 +4351,71 @@ def test_ws_async_copy_wait_visibility(FAILURE, device, run_wrapper, monkeypatch
     kernel[(1, )](input, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("FAILURE", [True, False])
+def test_ws_async_copy_overwrite_visibility(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
+    if run_wrapper:
+        result = run_in_process(test_ws_async_copy_overwrite_visibility,
+                                (FAILURE, device, False, monkeypatch, num_ctas))
+        if FAILURE:
+            assert_expected_cuda_failure(result.exc)
+            assert "Buffer being accessed has outstanding writes" in result.driver_stderr_output
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def ws_default(input, smem, bar, layout: ttgl.constexpr):
+        block_x: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
+        offs = ttgl.arange(0, block_x, layout)
+        smem.store(ttgl.zeros([block_x], ttgl.float16, layout))
+        mbarrier.arrive(bar.index(0), count=1)
+        ampere.async_copy.async_load(smem, input + offs)
+        ampere.async_copy.commit_group()
+        ampere.async_copy.wait_group(0)
+        mbarrier.arrive(bar.index(1), count=1)
+
+    @gluon.jit
+    def ws_1(output, smem, bar, FAILURE: ttgl.constexpr, layout: ttgl.constexpr):
+        block_x: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
+        offs = ttgl.arange(0, block_x, layout)
+        # This barrier only covers the first write.
+        mbarrier.wait(bar.index(0), phase=0)
+        # A relaxed wait orders the load after the copy without acquiring the copied data.
+        sem: ttgl.constexpr = "relaxed" if FAILURE else None
+        mbarrier.wait(bar.index(1), phase=0, sem=sem)
+        ttgl.store(output + offs, smem.load(layout))
+
+    @gluon.jit
+    def kernel(input, output, FAILURE: ttgl.constexpr):
+        block_x: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
+        cga_layout: ttgl.constexpr = default_cga_layout(ttgl.num_ctas(), 1)
+        smem_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0],
+                                                                cga_layout=cga_layout)
+        blocked_layout: ttgl.constexpr = ttgl.BlockedLayout(size_per_thread=[block_x], threads_per_warp=[32],
+                                                            warps_per_cta=[4], order=[0], cga_layout=cga_layout)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [block_x], smem_layout)
+        bar = mbarrier.allocate_mbarrier(batch=2)
+        mbarrier.init(bar.index(0), count=1)
+        mbarrier.init(bar.index(1), count=1)
+        ttgl.warp_specialize([
+            (ws_default, (input, smem, bar, blocked_layout)),
+            (ws_1, (output, smem, bar, FAILURE, blocked_layout)),
+        ], [4], [32])
+
+    block_x = XBLOCK.value * num_ctas
+    input = torch.randn((block_x, ), device=device, dtype=torch.float16)
+    output = torch.empty((block_x, ), device=device, dtype=torch.float16)
+    kernel[(1, )](input, output, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
+    if not FAILURE:
+        torch.testing.assert_close(output, input)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 9, reason="Requires hopper")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_ws_wgmma_wait_visibility(FAILURE, device, run_wrapper, monkeypatch, num_ctas):

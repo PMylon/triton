@@ -819,6 +819,182 @@ def async_copy_load_store():
         torch.testing.assert_close(output[:2], input_t.expand(2, XBLOCK, XBLOCK))
 
 
+def ws_async_copy_overwrite():
+    """
+    Write a tile and signal a barrier, then overwrite the tile with an async load.
+    Another partition waits on that barrier and reads the tile. The read is only
+    safe if it also waits on a second barrier, signaled after the load completes.
+    """
+    mode = sys.argv[2]
+    release = sys.argv[3] == "True"
+    acquire_first = sys.argv[4] == "True"
+
+    @gluon.jit
+    def producer(source, desc, tile, bars, done, layout: ttgl.constexpr, MODE: ttgl.constexpr, RELEASE: ttgl.constexpr,
+                 ACQUIRE_FIRST: ttgl.constexpr):
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        offsets = rows * 32 + cols
+        if MODE == "store":
+            tile.store(ttgl.load(source + offsets))
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(0), count=1)
+        else:
+            ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], tile, mbarrier=bars.index(0))
+        ttgl.amd.cdna5.mbarrier.wait(bars.index(0), phase=0)
+        if ACQUIRE_FIRST:
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(2), phase=0)
+        ttgl.amd.cdna5.async_copy.global_to_shared(tile, source + 1024 + offsets)
+        ttgl.amd.cdna5.async_copy.commit_group()
+        ttgl.amd.cdna5.async_copy.wait_group(0)
+        if RELEASE:
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(1), count=1)
+        else:
+            # Signal only after all producer warps have waited for the copy.
+            ttgl.barrier()
+            ttgl.atomic_store(done, 1, sem="relaxed", scope="cta")
+
+    @gluon.jit
+    def consumer(output, tile, bars, done, layout: ttgl.constexpr, RELEASE: ttgl.constexpr,
+                 ACQUIRE_FIRST: ttgl.constexpr):
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        offsets = rows * 32 + cols
+        # The first barrier only covers the first write to the tile. Wait for it
+        # either before or after the producer overwrites the tile.
+        if ACQUIRE_FIRST:
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(0), phase=0)
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(2), count=1)
+        if not RELEASE:
+            # Wait for the producer to finish without acquiring the new write.
+            ttgl.atomic_poll(done, 1, sem="relaxed", scope="cta")
+        if not ACQUIRE_FIRST:
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(0), phase=0)
+        if RELEASE:
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(1), phase=0)
+        ttgl.store(output + offsets, tile.load(layout))
+
+    @gluon.jit
+    def kernel(source, output, done, MODE: ttgl.constexpr, RELEASE: ttgl.constexpr, ACQUIRE_FIRST: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+        desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(32, 32), strides=(32, 1),
+                                                         block_shape=(32, 32), layout=tile_layout)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [32, 32], tile_layout)
+        bars = ttgl.allocate_shared_memory(ttgl.int64, [3, 1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
+
+        ttgl.amd.cdna5.mbarrier.init(bars.index(0), count=128 if MODE == "store" else 4)
+        ttgl.amd.cdna5.mbarrier.init(bars.index(1), count=128)
+        ttgl.amd.cdna5.mbarrier.init(bars.index(2), count=128)
+        ttgl.warp_specialize([
+            (producer, (source, desc, tile, bars, done, layout, MODE, RELEASE, ACQUIRE_FIRST)),
+            (consumer, (output, tile, bars, done, layout, RELEASE, ACQUIRE_FIRST)),
+        ], [4])
+
+    source = torch.arange(1, 2049, dtype=torch.int32, device="cuda")
+    output = torch.empty_like(source[:1024])
+    done = torch.zeros(1, dtype=torch.int32, device="cuda")
+    kernel[(1, )](source, output, done, MODE=mode, RELEASE=release, ACQUIRE_FIRST=acquire_first, num_warps=4)
+    if release:
+        torch.testing.assert_close(output, source[1024:])
+
+
+def ws_async_store_overwrite():
+    """Overwrite the source of a completed async store from another partition."""
+    mode = sys.argv[2]
+    release = sys.argv[3] == "True"
+
+    @gluon.jit
+    def reader(output, tile, bars, layout: ttgl.constexpr, MODE: ttgl.constexpr, RELEASE: ttgl.constexpr):
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        offsets = rows * 32 + cols
+        if MODE == "second_store" or MODE == "second_store_acquired":
+            ttgl.amd.cdna5.async_copy.shared_to_global(output + 1024 + offsets, tile)
+            ttgl.amd.cdna5.async_copy.commit_group()
+            ttgl.amd.cdna5.async_copy.wait_group(0)
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(0), count=1)
+            if MODE == "second_store_acquired":
+                # Let the writer acquire the first store's release.
+                ttgl.amd.cdna5.mbarrier.wait(bars.index(2), phase=0)
+        ttgl.amd.cdna5.async_copy.shared_to_global(output + offsets, tile)
+        if MODE == "uncommitted":
+            ttgl.amd.cdna5.async_copy.wait_group(-1)
+        else:
+            ttgl.amd.cdna5.async_copy.commit_group()
+            if MODE == "early_release" or MODE == "pending":
+                ttgl.amd.cdna5.mbarrier.arrive(bars.index(0), count=1)
+            if MODE == "pending":
+                ttgl.amd.cdna5.mbarrier.wait(bars.index(1), phase=0)
+            if MODE == "partial_wait":
+                ttgl.amd.cdna5.async_copy.commit_group()
+                ttgl.amd.cdna5.async_copy.wait_group(1)
+            else:
+                ttgl.amd.cdna5.async_copy.wait_group(0)
+        if RELEASE:
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(1), count=1)
+        elif MODE != "pending":
+            # An async-copy arrival covers loads, not the store's shared-memory read.
+            ttgl.amd.cdna5.async_copy.mbarrier_arrive(bars.index(1))
+
+    @gluon.jit
+    def writer(source, desc, output, tile, bars, layout: ttgl.constexpr, MODE: ttgl.constexpr):
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        offsets = rows * 32 + cols
+        if MODE == "second_store_acquired":
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(0), phase=0)
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(2), count=1)
+        if MODE != "pending":
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(1), phase=0)
+        if MODE == "second_store" or MODE == "early_release" or MODE == "pending":
+            # This barrier was signaled before the last store completed.
+            ttgl.amd.cdna5.mbarrier.wait(bars.index(0), phase=0)
+        if MODE == "local_store":
+            tile.store(ttgl.load(source + offsets))
+        else:
+            ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], tile)
+            ttgl.amd.cdna5.tdm.async_wait(0)
+        if MODE == "pending":
+            ttgl.amd.cdna5.mbarrier.arrive(bars.index(1), count=1)
+        ttgl.store(output + 2048 + offsets, tile.load(layout))
+
+    @gluon.jit
+    def kernel(source, output, MODE: ttgl.constexpr, RELEASE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+        desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(32, 32), strides=(32, 1),
+                                                         block_shape=(32, 32), layout=tile_layout)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [32, 32], tile_layout)
+        tile.store(ttgl.full([32, 32], -5, ttgl.int32, layout))
+        if MODE == "same_partition":
+            rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+            cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+            offsets = rows * 32 + cols
+            ttgl.amd.cdna5.async_copy.shared_to_global(output + offsets, tile)
+            ttgl.amd.cdna5.async_copy.commit_group()
+            ttgl.amd.cdna5.async_copy.wait_group(0)
+            ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], tile)
+            ttgl.amd.cdna5.tdm.async_wait(0)
+            ttgl.store(output + 2048 + offsets, tile.load(layout))
+        else:
+            bars = ttgl.allocate_shared_memory(ttgl.int64, [3, 1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
+            for i in ttgl.static_range(3):
+                ttgl.amd.cdna5.mbarrier.init(bars.index(i), count=128)
+            ttgl.warp_specialize([
+                (reader, (output, tile, bars, layout, MODE, RELEASE)),
+                (writer, (source, desc, output, tile, bars, layout, MODE)),
+            ], [4])
+
+    source = torch.arange(1, 1025, dtype=torch.int32, device="cuda")
+    output = torch.empty((3072, ), dtype=torch.int32, device="cuda")
+    kernel[(1, )](source, output, MODE=mode, RELEASE=release, num_warps=4)
+    if release or mode == "same_partition":
+        torch.testing.assert_close(output[:1024], torch.full_like(source, -5))
+        if mode in ("second_store", "second_store_acquired"):
+            torch.testing.assert_close(output[1024:2048], torch.full_like(source, -5))
+        torch.testing.assert_close(output[2048:], source)
+
+
 @gluon.jit
 def tdm_load_tile(tile_source, mbarrier=None):
     tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
@@ -1487,6 +1663,8 @@ if __name__ == "__main__":
     tests["async_wait_count_bounds"] = async_wait_count_bounds
     tests["async_wait_uncommitted"] = async_wait_uncommitted
     tests["async_copy_load_store"] = async_copy_load_store
+    tests["ws_async_copy_overwrite"] = ws_async_copy_overwrite
+    tests["ws_async_store_overwrite"] = ws_async_store_overwrite
     tests["async_copy_wait_pending_tdm"] = async_copy_wait_pending_tdm
     tests["async_copy_mbarrier_completion"] = async_copy_mbarrier_completion
     tests["async_copy_mbarrier_warp_specialized"] = async_copy_mbarrier_warp_specialized
