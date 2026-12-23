@@ -1905,6 +1905,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     // CHECK: %[[THREAD_BIT:.*]] = arith.constant 0 : i32
     // CHECK: tt.call @__triton_consan_check_outstanding_commits{{.*}}%[[THREAD_BIT]], %[[WRT_COMMITS_GLOB]]
     // CHECK: tt.call @__triton_consan_verify_read_visibility_nw1
+    // Issuing the copy resets the visibility of earlier writes to its destination.
+    // CHECK: %[[NO_OBSERVERS:.*]] = arith.constant 0 : i64
+    // CHECK-NEXT: tt.call @__triton_consan_publish_write_visibility_nw1{{.*}}(%{{[^,]+}}, %{{[^,]+}}, %[[NO_OBSERVERS]],
     // CHECK: %[[THREAD_BIT:.*]] = arith.constant 0 : i32
     // CHECK: tt.call @__triton_consan_stage_access_for_commit_nw1{{.*}}%[[THREAD_BIT]], %[[WRT_COMMITS_GLOB]]
     // CHECK: ttg.async_copy_global_to_local

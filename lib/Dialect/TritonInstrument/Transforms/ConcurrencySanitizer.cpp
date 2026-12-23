@@ -1595,11 +1595,9 @@ private:
             MemEffectsOpInfo::TrackingKind::CommitCount) {
           assert(memType == MemType::SHARED_MEM);
           if (effect.rw == RW::Write &&
-              opInfo->commitKind == CommitKind::AsyncCp &&
-              (auxData.hasAsyncCopyMbarriers ||
-               auxData.hasAsyncProxyFenceTracking))
+              opInfo->commitKind == CommitKind::AsyncCp)
             funcBuilder.createPublishWriteVisibilityCall(
-                b, bufferMask, 0, pred, memType, op, effectCTAs);
+                b, bufferMask, /*threadMask=*/0, pred, memType, op, effectCTAs);
           funcBuilder.createStageAccessForCommitCall(
               b, bufferMask, baseThread, pred, memType, opInfo->commitKind, op);
         }

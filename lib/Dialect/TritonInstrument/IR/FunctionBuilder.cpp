@@ -2152,6 +2152,141 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
       });
 }
 
+static void setReadVisibility(ImplicitLocOpBuilder &fb, Value bufferSelection,
+                              bool singleBuffer, Value readerMaskVal,
+                              Value observerMaskVal, Value readVisibilityPtr,
+                              RankedTensorType readVisibilityType,
+                              Value readTrackingPtr,
+                              RankedTensorType readTrackingType,
+                              Value effectCTAs) {
+  const bool hasReadTracking = static_cast<bool>(readTrackingPtr);
+  SmallVector<int64_t> visibilityStrides, trackingStrides;
+  auto createBufferView = [&](RankedTensorType type,
+                              SmallVectorImpl<int64_t> &strides) {
+    if (!singleBuffer)
+      return type;
+    SmallVector<int64_t> shape(type.getShape());
+    strides.resize(shape.size(), 1);
+    for (unsigned dim = 1; dim < shape.size(); ++dim)
+      strides[dim] = strides[dim - 1] * shape[dim - 1];
+    shape[1] = 1;
+    // Distribute lanes over the narrowed shape to avoid redundant loads.
+    return tti::getIntTensorType(fb.getInsertionBlock()->getParent(), shape,
+                                 type.getElementType().getIntOrFloatBitWidth());
+  };
+  RankedTensorType visibilityType =
+      createBufferView(readVisibilityType, visibilityStrides);
+  RankedTensorType trackingType;
+  if (hasReadTracking)
+    trackingType = createBufferView(readTrackingType, trackingStrides);
+
+  auto selectBufferPointer = [&](Value ptr, RankedTensorType type) -> Value {
+    if (!singleBuffer)
+      return ptr;
+    Value stride = arith::ConstantIntOp::create(fb, type.getShape()[0], 32);
+    Value offset = arith::MulIOp::create(fb, bufferSelection, stride);
+    return triton::AddPtrOp::create(fb, ptr.getType(), ptr, offset).getResult();
+  };
+  readVisibilityPtr =
+      selectBufferPointer(readVisibilityPtr, readVisibilityType);
+  if (hasReadTracking)
+    readTrackingPtr = selectBufferPointer(readTrackingPtr, readTrackingType);
+
+  Value currentCTA = createCurrentCTAMask(fb);
+  auto createBufferRows = [&](RankedTensorType tableType) -> Value {
+    if (singleBuffer) {
+      auto maskType = cast<RankedTensorType>(tableType.clone(fb.getI1Type()));
+      return tti::createConstIntTensor(fb, fb.getLoc(), 1, maskType);
+    }
+    return convertAndBroadcast(fb, bufferSelection, {1}, tableType);
+  };
+  auto createReaderRows = [&](RankedTensorType tableType) {
+    Value rows = createBufferRows(tableType);
+    Value ownerMask = createCTASetMask(fb, tableType, /*dim=*/0, effectCTAs);
+    Value readerCTAMask =
+        createCTASetMask(fb, tableType, /*dim=*/4, currentCTA);
+    rows = arith::AndIOp::create(fb, rows, ownerMask);
+    return arith::AndIOp::create(fb, rows, readerCTAMask);
+  };
+  auto clearReader = [&](Value table, RankedTensorType tableType, Value rows) {
+    auto elemType = cast<IntegerType>(tableType.getElementType());
+    Value readerMaskElem = adjustIntegerWidth(fb, readerMaskVal, elemType);
+    Value readerBit = triton::SplatOp::create(fb, tableType, readerMaskElem);
+    Value allOnes = tti::createConstIntTensor(fb, fb.getLoc(), -1, tableType,
+                                              /*isSigned=*/true);
+    Value notReaderBit = arith::XOrIOp::create(fb, readerBit, allOnes);
+    Value withoutReader = arith::AndIOp::create(fb, table, notReaderBit);
+    return arith::SelectOp::create(fb, rows, withoutReader, table).getResult();
+  };
+
+  Value readVisibility = tti::createLoadScratchMemory(
+      fb, fb.getLoc(), readVisibilityPtr, visibilityType, visibilityStrides);
+  Value visibilityRows = createReaderRows(visibilityType);
+  // A logical reader reuses one bit for every read. Remove the previous
+  // generation before publishing the current one so an old observer or
+  // barrier snapshot cannot license a later unfinished read.
+  Value newVisibility =
+      clearReader(readVisibility, visibilityType, visibilityRows);
+  auto elemType = cast<IntegerType>(visibilityType.getElementType());
+  Value readerMaskElem = adjustIntegerWidth(fb, readerMaskVal, elemType);
+  Value readerBit = triton::SplatOp::create(fb, visibilityType, readerMaskElem);
+  Value observerColumnMask =
+      createThreadColumnMask(fb, observerMaskVal, visibilityType,
+                             /*columnDim=*/3);
+  Value observerCTAMask =
+      createCTASetMask(fb, visibilityType, /*dim=*/2, currentCTA);
+  Value observerRows =
+      arith::AndIOp::create(fb, visibilityRows, observerCTAMask);
+  observerRows = arith::AndIOp::create(fb, observerRows, observerColumnMask);
+  Value withReader = arith::OrIOp::create(fb, newVisibility, readerBit);
+  newVisibility =
+      arith::SelectOp::create(fb, observerRows, withReader, newVisibility);
+  tti::createStoreScratchMemory(fb, fb.getLoc(), readVisibilityPtr,
+                                newVisibility, visibilityType,
+                                /*currentCTAOnly=*/false,
+                                /*storeMask=*/nullptr, visibilityStrides);
+
+  if (hasReadTracking) {
+    if (readTrackingType.getShape()[4] == 1) {
+      Value readTracking = tti::createLoadScratchMemory(
+          fb, fb.getLoc(), readTrackingPtr, trackingType, trackingStrides);
+      Value trackingRows = createReaderRows(trackingType);
+      Value newTracking = clearReader(readTracking, trackingType, trackingRows);
+      tti::createStoreScratchMemory(fb, fb.getLoc(), readTrackingPtr,
+                                    newTracking, trackingType,
+                                    /*currentCTAOnly=*/false,
+                                    /*storeMask=*/nullptr, trackingStrides);
+    } else {
+      RankedTensorType fullBankType = tti::getSlicedTensorType(
+          readTrackingType, {0, 1, 2, 3}, readTrackingType.getElementType());
+      RankedTensorType bankType = tti::getSlicedTensorType(
+          trackingType, {0, 1, 2, 3}, trackingType.getElementType());
+      SmallVector<int64_t> bankStrides;
+      if (singleBuffer)
+        bankStrides.assign(trackingStrides.begin(),
+                           trackingStrides.begin() + 4);
+      Value trackingRows = createBufferRows(bankType);
+      Value ownerMask = createCTASetMask(fb, bankType, /*dim=*/0, effectCTAs);
+      trackingRows = arith::AndIOp::create(fb, trackingRows, ownerMask);
+      Value originId = tti::ExperimentalClusterCTAIdOp::create(fb, fb.getLoc());
+      for (int phase = 0; phase < 2; ++phase) {
+        // The pointer is a B=1 view into the original allocation. Origin
+        // and phase banks are still separated by the full table stride.
+        Value bankPtr = createTrackingOriginPhasePointer(
+            fb, readTrackingPtr, readTrackingType, fullBankType, originId,
+            phase);
+        Value tracking = tti::createLoadScratchMemory(fb, fb.getLoc(), bankPtr,
+                                                      bankType, bankStrides);
+        Value updated = clearReader(tracking, bankType, trackingRows);
+        tti::createStoreScratchMemory(fb, fb.getLoc(), bankPtr, updated,
+                                      bankType,
+                                      /*currentCTAOnly=*/false,
+                                      /*storeMask=*/nullptr, bankStrides);
+      }
+    }
+  }
+}
+
 void FunctionBuilder::createSetReadVisibilityCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int reader,
     uint64_t observerMask, Value pred, MemType memType, Operation *insertPoint,
@@ -2205,151 +2340,10 @@ void FunctionBuilder::createSetReadVisibilityCall(
         auto [prevBlock, ifBlock, thenBlock] = createIfBlock(fb, pred);
         fb.setInsertionPointToStart(ifBlock);
 
-        SmallVector<int64_t> visibilityStrides, trackingStrides;
-        auto createBufferView = [&](RankedTensorType type,
-                                    SmallVectorImpl<int64_t> &strides) {
-          if (!singleBuffer)
-            return type;
-          SmallVector<int64_t> shape(type.getShape());
-          strides.resize(shape.size(), 1);
-          for (unsigned dim = 1; dim < shape.size(); ++dim)
-            strides[dim] = strides[dim - 1] * shape[dim - 1];
-          shape[1] = 1;
-          // Distribute lanes over the narrowed shape to avoid redundant loads.
-          return tti::getIntTensorType(
-              fb.getInsertionBlock()->getParent(), shape,
-              type.getElementType().getIntOrFloatBitWidth());
-        };
-        RankedTensorType visibilityType =
-            createBufferView(readVisibilityType, visibilityStrides);
-        RankedTensorType trackingType;
-        if (hasReadTracking)
-          trackingType = createBufferView(readTrackingType, trackingStrides);
-
-        auto selectBufferPointer = [&](Value ptr,
-                                       RankedTensorType type) -> Value {
-          if (!singleBuffer)
-            return ptr;
-          Value stride =
-              arith::ConstantIntOp::create(fb, type.getShape()[0], 32);
-          Value offset = arith::MulIOp::create(fb, bufferSelection, stride);
-          return triton::AddPtrOp::create(fb, ptr.getType(), ptr, offset)
-              .getResult();
-        };
-        readVisibilityPtr =
-            selectBufferPointer(readVisibilityPtr, readVisibilityType);
-        if (hasReadTracking)
-          readTrackingPtr =
-              selectBufferPointer(readTrackingPtr, readTrackingType);
-
-        Value currentCTA = createCurrentCTAMask(fb);
-        auto createBufferRows = [&](RankedTensorType tableType) -> Value {
-          if (singleBuffer) {
-            auto maskType =
-                cast<RankedTensorType>(tableType.clone(fb.getI1Type()));
-            return tti::createConstIntTensor(fb, fb.getLoc(), 1, maskType);
-          }
-          return convertAndBroadcast(fb, bufferSelection, {1}, tableType);
-        };
-        auto createReaderRows = [&](RankedTensorType tableType) {
-          Value rows = createBufferRows(tableType);
-          Value ownerMask =
-              createCTASetMask(fb, tableType, /*dim=*/0, effectCTAs);
-          Value readerCTAMask =
-              createCTASetMask(fb, tableType, /*dim=*/4, currentCTA);
-          rows = arith::AndIOp::create(fb, rows, ownerMask);
-          return arith::AndIOp::create(fb, rows, readerCTAMask);
-        };
-        auto clearReader = [&](Value table, RankedTensorType tableType,
-                               Value rows) {
-          auto elemType = cast<IntegerType>(tableType.getElementType());
-          Value readerMaskElem =
-              adjustIntegerWidth(fb, readerMaskVal, elemType);
-          Value readerBit =
-              triton::SplatOp::create(fb, tableType, readerMaskElem);
-          Value allOnes =
-              tti::createConstIntTensor(fb, fb.getLoc(), -1, tableType,
-                                        /*isSigned=*/true);
-          Value notReaderBit = arith::XOrIOp::create(fb, readerBit, allOnes);
-          Value withoutReader = arith::AndIOp::create(fb, table, notReaderBit);
-          return arith::SelectOp::create(fb, rows, withoutReader, table)
-              .getResult();
-        };
-
-        Value readVisibility =
-            tti::createLoadScratchMemory(fb, fb.getLoc(), readVisibilityPtr,
-                                         visibilityType, visibilityStrides);
-        Value visibilityRows = createReaderRows(visibilityType);
-        // A logical reader reuses one bit for every read. Remove the previous
-        // generation before publishing the current one so an old observer or
-        // barrier snapshot cannot license a later unfinished read.
-        Value newVisibility =
-            clearReader(readVisibility, visibilityType, visibilityRows);
-        auto elemType = cast<IntegerType>(visibilityType.getElementType());
-        Value readerMaskElem = adjustIntegerWidth(fb, readerMaskVal, elemType);
-        Value readerBit =
-            triton::SplatOp::create(fb, visibilityType, readerMaskElem);
-        Value observerColumnMask =
-            createThreadColumnMask(fb, observerMaskVal, visibilityType,
-                                   /*columnDim=*/3);
-        Value observerCTAMask =
-            createCTASetMask(fb, visibilityType, /*dim=*/2, currentCTA);
-        Value observerRows =
-            arith::AndIOp::create(fb, visibilityRows, observerCTAMask);
-        observerRows =
-            arith::AndIOp::create(fb, observerRows, observerColumnMask);
-        Value withReader = arith::OrIOp::create(fb, newVisibility, readerBit);
-        newVisibility = arith::SelectOp::create(fb, observerRows, withReader,
-                                                newVisibility);
-        tti::createStoreScratchMemory(fb, fb.getLoc(), readVisibilityPtr,
-                                      newVisibility, visibilityType,
-                                      /*currentCTAOnly=*/false,
-                                      /*storeMask=*/nullptr, visibilityStrides);
-
-        if (hasReadTracking) {
-          if (readTrackingType.getShape()[4] == 1) {
-            Value readTracking =
-                tti::createLoadScratchMemory(fb, fb.getLoc(), readTrackingPtr,
-                                             trackingType, trackingStrides);
-            Value trackingRows = createReaderRows(trackingType);
-            Value newTracking =
-                clearReader(readTracking, trackingType, trackingRows);
-            tti::createStoreScratchMemory(
-                fb, fb.getLoc(), readTrackingPtr, newTracking, trackingType,
-                /*currentCTAOnly=*/false,
-                /*storeMask=*/nullptr, trackingStrides);
-          } else {
-            RankedTensorType fullBankType =
-                tti::getSlicedTensorType(readTrackingType, {0, 1, 2, 3},
-                                         readTrackingType.getElementType());
-            RankedTensorType bankType = tti::getSlicedTensorType(
-                trackingType, {0, 1, 2, 3}, trackingType.getElementType());
-            SmallVector<int64_t> bankStrides;
-            if (singleBuffer)
-              bankStrides.assign(trackingStrides.begin(),
-                                 trackingStrides.begin() + 4);
-            Value trackingRows = createBufferRows(bankType);
-            Value ownerMask =
-                createCTASetMask(fb, bankType, /*dim=*/0, effectCTAs);
-            trackingRows = arith::AndIOp::create(fb, trackingRows, ownerMask);
-            Value originId =
-                tti::ExperimentalClusterCTAIdOp::create(fb, fb.getLoc());
-            for (int phase = 0; phase < 2; ++phase) {
-              // The pointer is a B=1 view into the original allocation. Origin
-              // and phase banks are still separated by the full table stride.
-              Value bankPtr = createTrackingOriginPhasePointer(
-                  fb, readTrackingPtr, readTrackingType, fullBankType, originId,
-                  phase);
-              Value tracking = tti::createLoadScratchMemory(
-                  fb, fb.getLoc(), bankPtr, bankType, bankStrides);
-              Value updated = clearReader(tracking, bankType, trackingRows);
-              tti::createStoreScratchMemory(fb, fb.getLoc(), bankPtr, updated,
-                                            bankType,
-                                            /*currentCTAOnly=*/false,
-                                            /*storeMask=*/nullptr, bankStrides);
-            }
-          }
-        }
+        setReadVisibility(fb, bufferSelection, singleBuffer, readerMaskVal,
+                          observerMaskVal, readVisibilityPtr,
+                          readVisibilityType, readTrackingPtr, readTrackingType,
+                          effectCTAs);
 
         fb.setInsertionPointToEnd(thenBlock);
         triton::ReturnOp::create(fb);
@@ -4449,6 +4443,9 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
       auxData.hasAsyncCopyMbarriers && commitKind == CommitKind::AsyncCp;
   if (!hasWriteVisibility && !hasReadVisibility)
     return;
+
+  bool recordAsyncStoreReads =
+      hasReadVisibility && commitKind == CommitKind::AsyncCpRead;
   if (!pred)
     pred = arith::ConstantIntOp::create(b, 1, 1);
 
@@ -4464,7 +4461,8 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
   SmallVector<Value> args = {threadVal, transferMaskVal, outstandingNumVal,
                              pred, outstandingCommits.value};
   ManglingArgs specializationArgs{commitsType, uint64_t(retainCopies),
-                                  uint64_t(includeStaged)};
+                                  uint64_t(includeStaged),
+                                  uint64_t(recordAsyncStoreReads)};
 
   RankedTensorType writeVisibilityType;
   if (hasWriteVisibility) {
@@ -4482,6 +4480,13 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
     args.push_back(readVisibility.value);
     specializationArgs.append(Type(readVisibilityType));
   }
+  RankedTensorType readTrackingType;
+  if (recordAsyncStoreReads && !auxData.readTracking[(int)memType].empty()) {
+    ValueType readTracking = auxData.readTracking[(int)memType].at(insertPoint);
+    readTrackingType = cast<RankedTensorType>(readTracking.type);
+    args.push_back(readTracking.value);
+    specializationArgs.append(Type(readTrackingType));
+  }
 
   std::string functionName = hasWriteVisibility && hasReadVisibility
                                  ? "clear_outstanding_commits_transfer_both"
@@ -4490,9 +4495,9 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
                                  : "clear_outstanding_commits_transfer_reads";
   createCallToCachedFunction(
       b, functionName, args, /*assertInfo=*/std::nullopt, specializationArgs,
-      [commitsType, writeVisibilityType, readVisibilityType, hasWriteVisibility,
-       hasReadVisibility, retainCopies,
-       includeStaged](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      [commitsType, writeVisibilityType, readVisibilityType, readTrackingType,
+       hasWriteVisibility, hasReadVisibility, retainCopies, includeStaged,
+       recordAsyncStoreReads](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value threadVal = entryBlock->getArgument(0);
         Value transferMaskVal = entryBlock->getArgument(1);
         Value outstandingNumVal = entryBlock->getArgument(2);
@@ -4505,6 +4510,9 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
         Value readVisibilityPtr;
         if (hasReadVisibility)
           readVisibilityPtr = entryBlock->getArgument(nextArg++);
+        Value readTrackingPtr;
+        if (readTrackingType)
+          readTrackingPtr = entryBlock->getArgument(nextArg++);
 
         auto [prevBlock, ifBlock, thenBlock] = createIfBlock(fb, pred);
         fb.setInsertionPointToStart(ifBlock);
@@ -4556,7 +4564,20 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
                                          writeMask);
         }
 
-        if (hasReadVisibility) {
+        if (recordAsyncStoreReads) {
+          // Record the async store's read only for the issuer and its peers.
+          // Updating every observer column would hide races with other
+          // partitions.
+          Value retiredBuffers = reduce<arith::OrIOp>(fb, rowMask, {0});
+          Value threadShift =
+              adjustIntegerWidth(fb, threadVal, fb.getI64Type());
+          Value readerMask = arith::ShLIOp::create(
+              fb, arith::ConstantIntOp::create(fb, 1, 64), threadShift);
+          setReadVisibility(fb, retiredBuffers, /*singleBuffer=*/false,
+                            readerMask, transferMaskVal, readVisibilityPtr,
+                            readVisibilityType, readTrackingPtr,
+                            readTrackingType, createCurrentCTAMask(fb));
+        } else if (hasReadVisibility) {
           Value readVisibility = tti::createLoadScratchMemory(
               fb, fb.getLoc(), readVisibilityPtr, readVisibilityType);
           Value readRowMask =

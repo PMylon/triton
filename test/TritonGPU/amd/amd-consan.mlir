@@ -1440,6 +1440,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %buffer = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x64xf32, #shared, #smem, mutable>
     // CHECK: tt.call @__triton_consan_verify_write_visibility
     // CHECK: tt.call @__triton_consan_verify_read_visibility
+    // CHECK: %[[NO_OBSERVERS:.*]] = arith.constant 0 : i64
+    // CHECK-NEXT: tt.call @__triton_consan_publish_write_visibility{{.*}}(%{{[^,]+}}, %{{[^,]+}}, %[[NO_OBSERVERS]],
     // CHECK: tt.call @__triton_consan_stage_access_for_commit
     // CHECK: amdg.buffer_load_to_local
     %token = amdg.buffer_load_to_local %ptr[%offsets] into %buffer : !tt.ptr<f32>[tensor<32x64xi32, #blocked>] -> <32x64xf32, #shared, #smem, mutable>
@@ -1523,6 +1525,117 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_reads
     // CHECK-NOT: tt.call @__triton_consan_clear_outstanding_commits_transfer_
     // CHECK: amdg.async_wait
+    amdg.async_wait {"ttg.num_commit_groups" = 0 : i64, num_inst = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// Waiting for an async store makes its shared-memory read visible to
+// the issuing partition, but not to other partitions.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 8192 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 5 : i32} {
+  // CHECK-LABEL: tt.func private @__triton_consan_clear_outstanding_commits_transfer_reads
+  // CHECK-SAME: [[$STORE_WAIT:[^(]+]](%[[THREAD:[^:]+]]: i32,
+  // CHECK: %[[THREAD64:.*]] = arith.extui %[[THREAD]] : i32 to i64
+  // CHECK: %[[ONE:.*]] = arith.constant 1 : i64
+  // CHECK: %[[READER:.*]] = arith.shli %[[ONE]], %[[THREAD64]] : i64
+  // Clear the reader bit in every observer column.
+  // CHECK: %[[OLD_READER:.*]] = arith.trunci %[[READER]] : i64 to i32
+  // CHECK: %[[OLD_BIT:.*]] = tt.splat %[[OLD_READER]] : i32 -> tensor<1x2x1x2x1xi32,
+  // CHECK: %[[ONES:.*]] = arith.constant dense<-1>
+  // CHECK: %[[OTHERS:.*]] = arith.xori %[[OLD_BIT]], %[[ONES]]
+  // CHECK: %[[WITHOUT_READER:.*]] = arith.andi %[[VISIBILITY:[^,]+]], %[[OTHERS]]
+  // CHECK: %[[CLEARED:.*]] = arith.select %[[ROWS:[^,]+]], %[[WITHOUT_READER]], %[[VISIBILITY]]
+  // Set it again only for the issuing partition.
+  // CHECK: %[[READER32:.*]] = arith.trunci %[[READER]] : i64 to i32
+  // CHECK: %[[READER_BIT:.*]] = tt.splat %[[READER32]]
+  // CHECK: %[[LOCAL_ROWS:.*]] = arith.andi %[[ROWS]],
+  // CHECK: %[[OBSERVER_ROWS:.*]] = arith.andi %[[LOCAL_ROWS]],
+  // CHECK: %[[WITH_READER:.*]] = arith.ori %[[CLEARED]], %[[READER_BIT]] :
+  // CHECK: %[[UPDATED:.*]] = arith.select %[[OBSERVER_ROWS]], %[[WITH_READER]], %[[CLEARED]]
+  // CHECK: tt.store %{{[^,]+}}, %[[UPDATED]]
+  // Clear the issuing partition's bit from the barrier's read-tracking mask.
+  // CHECK: %[[TRACK_READER:.*]] = arith.trunci %[[READER]] : i64 to i32
+  // CHECK: %[[TRACK_BIT:.*]] = tt.splat %[[TRACK_READER]] : i32 -> tensor<1x2x1x1x1x2xi32,
+  // CHECK: %[[ALL:.*]] = arith.constant dense<-1>
+  // CHECK: %[[KEEP:.*]] = arith.xori %[[TRACK_BIT]], %[[ALL]]
+  // CHECK: %[[UNTRACKED:.*]] = arith.andi %[[TRACKING:[^,]+]], %[[KEEP]]
+  // CHECK: %[[NEW_TRACKING:.*]] = arith.select %{{[^,]+}}, %[[UNTRACKED]], %[[TRACKING]]
+  // CHECK: tt.store %{{[^,]+}}, %[[NEW_TRACKING]]
+  // CHECK-LABEL: tt.return
+  // CHECK-LABEL: tt.func public @async_store_sets_read_visibility(
+  tt.func public @async_store_sets_read_visibility(%ptr: !tt.ptr<f32>) {
+    %bar = ttg.local_alloc {allocation.offset = 4096 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    // Initialize a barrier to enable read tracking.
+    amdg.init_barrier %bar, 32 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttg.warp_specialize(%ptr) attributes {actualRegisters = array<i32: 32, 32>, allocation.offset = 4224 : i32, requestedRegisters = array<i32: 32>, warpGroupStartIds = array<i32: 4>}
+    default {
+      ttg.warp_yield
+    }
+    // CHECK: partition0(
+    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_writes
+    // CHECK-DAG: %[[ISSUER:.*]] = arith.constant 1 : i32
+    // CHECK-DAG: %[[ISSUER_MASK:.*]] = arith.constant 2 : i64
+    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_reads[[$STORE_WAIT]](%[[ISSUER]], %[[ISSUER_MASK]],
+    partition0(%arg0: !tt.ptr<f32>) num_warps(1) {
+      %buffer = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+      %ptrs = tt.splat %arg0 : !tt.ptr<f32> -> tensor<32x32x!tt.ptr<f32>, #blocked>
+      %store = amdg.async_copy_local_to_global %buffer, %ptrs : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32x!tt.ptr<f32>, #blocked>
+      %group = ttg.async_commit_group tokens %store
+      amdg.async_wait {"ttg.num_commit_groups" = 0 : i64, num_inst = 0 : i32}
+      ttg.warp_return
+    } : (!tt.ptr<f32>) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// Clear the reader bit in the issuing CTA's read-tracking masks for both
+// barrier phases.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shared = 4104 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 1 : i32} {
+  // CHECK-LABEL: tt.func private @__triton_consan_clear_outstanding_commits_transfer_reads
+  // CHECK-SAME: %[[TRACKING:[^ :]+]]: !tt.ptr<i32>{{[^,)]*}})
+  // CHECK: tt.store {{.*}} : tensor<2x2x2x1x2x!tt.ptr<i32>
+  // Each bank spans 2 buffer CTAs x 2 buffers x 2 barrier CTAs.
+  // CHECK: %[[ORIGIN:.*]] = tti.experimental_cluster_cta_id
+  // CHECK: %[[STRIDE0:.*]] = arith.constant 8 : i32
+  // CHECK: %[[OFFSET0:.*]] = arith.muli %[[ORIGIN]], %[[STRIDE0]]
+  // CHECK: %[[PTR0:.*]] = tt.addptr %[[TRACKING]], %[[OFFSET0]]
+  // CHECK: tt.splat %[[PTR0]] :
+  // CHECK: %[[PHASE0:.*]] = tt.load {{.*}} : tensor<2x2x2x1x!tt.ptr<i32>
+  // CHECK: %[[CLEARED0:.*]] = arith.andi %[[PHASE0]],
+  // CHECK: %[[NEW0:.*]] = arith.select %[[BANK_ROWS:[^,]+]], %[[CLEARED0]], %[[PHASE0]]
+  // CHECK: tt.store %{{[^,]+}}, %[[NEW0]]
+  // CHECK: %[[CTAS:.*]] = arith.constant 2 : i32
+  // CHECK: %[[BANK1:.*]] = arith.addi %[[ORIGIN]], %[[CTAS]]
+  // CHECK: %[[STRIDE1:.*]] = arith.constant 8 : i32
+  // CHECK: %[[OFFSET1:.*]] = arith.muli %[[BANK1]], %[[STRIDE1]]
+  // CHECK: %[[PTR1:.*]] = tt.addptr %[[TRACKING]], %[[OFFSET1]]
+  // CHECK: tt.splat %[[PTR1]] :
+  // CHECK: %[[PHASE1:.*]] = tt.load {{.*}} : tensor<2x2x2x1x!tt.ptr<i32>
+  // CHECK: %[[CLEARED1:.*]] = arith.andi %[[PHASE1]],
+  // CHECK: %[[NEW1:.*]] = arith.select %[[BANK_ROWS]], %[[CLEARED1]], %[[PHASE1]]
+  // CHECK: tt.store %{{[^,]+}}, %[[NEW1]]
+  // CHECK-LABEL: tt.return
+  // CHECK-LABEL: tt.func public @async_store_sets_read_visibility_multi_cta(
+  tt.func public @async_store_sets_read_visibility_multi_cta(%dst: tensor<64x32x!tt.ptr<f32>, #blocked>) {
+    %buffer = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64x32xf32, #shared, #smem, mutable>
+    %bar = ttg.local_alloc {allocation.offset = 4096 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    amdg.init_barrier %bar, 32 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %store = amdg.async_copy_local_to_global %buffer, %dst : !ttg.memdesc<64x32xf32, #shared, #smem, mutable> -> tensor<64x32x!tt.ptr<f32>, #blocked>
+    %group = ttg.async_commit_group tokens %store
     amdg.async_wait {"ttg.num_commit_groups" = 0 : i64, num_inst = 0 : i32}
     tt.return
   }
