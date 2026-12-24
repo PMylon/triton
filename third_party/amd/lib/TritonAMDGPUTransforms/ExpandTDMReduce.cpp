@@ -1,4 +1,5 @@
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 
@@ -12,34 +13,6 @@ namespace mlir {
 } // namespace mlir
 
 namespace {
-SmallVector<Type> descriptorFieldTypes(TensorDescType type) {
-  auto *ctx = type.getContext();
-  unsigned rank = type.getShape().size();
-  SmallVector<Type> types{PointerType::get(
-      type.getSignlessBlockType().getElementType(), PtrAddrSpace::Global)};
-  types.append(rank, IntegerType::get(ctx, 32));
-  types.append(rank, IntegerType::get(ctx, 64));
-  types.push_back(IntegerType::get(ctx, 32));
-  return types;
-}
-
-struct ExtractedDescriptorFields {
-  Value base;
-  ValueRange bounds;
-  SmallVector<Value> strides;
-  Value predicate;
-};
-
-ExtractedDescriptorFields extract(OpBuilder &b, Location loc, Value desc) {
-  auto op = amdgpu::ExtractTensorDescriptorFieldsOp::create(
-      b, loc, descriptorFieldTypes(cast<TensorDescType>(desc.getType())), desc);
-  unsigned rank = cast<TensorDescType>(desc.getType()).getShape().size();
-  auto fields = op.getResults();
-  return {fields.front(), fields.slice(1, rank),
-          llvm::to_vector_of<Value>(fields.slice(1 + rank, rank)),
-          fields.back()};
-}
-
 std::optional<RMWOp> reductionKind(DescriptorReduceOp op) {
   Type type = op.getDesc().getType().getElementType();
   switch (op.getKind()) {
@@ -87,7 +60,7 @@ struct ExpandTDMReduce
       unsigned rank = shape.size();
       auto encoding = srcType.getEncoding();
       auto [base, bounds, strides, descriptorPredicate] =
-          extract(b, loc, op.getDesc());
+          amdgpu::extractTDMDescriptorFields(b, loc, op.getDesc());
       auto ptrType = srcType.clone(base.getType());
       auto maskType = srcType.clone(b.getI1Type());
       Value ptr = SplatOp::create(b, loc, ptrType, base);

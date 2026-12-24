@@ -1428,6 +1428,113 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 
 // -----
 
+// Two fused TDM loads target the same tile, each with its own predicate.
+// One writes the first half of the tile, while the other writes the whole tile.
+// The barrier is allocated at byte offset 1024, so only the full load can
+// overwrite it.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 2048 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK-LABEL: @fused_tdm_partial_same_destination
+  // CHECK: amdg.init_barrier
+  // CHECK: %[[HALF:.*]]:6 = amdg.extract_tensor_descriptor_fields %arg0
+  // CHECK: %[[HALF_ZERO:.*]] = arith.constant 0 : i32
+  // CHECK: %[[HALF_PRED:.*]] = arith.cmpi ne, %[[HALF]]#5, %[[HALF_ZERO]] : i32
+  // CHECK: %[[HALF_MASK:.*]] = arith.constant dense<[true, false, false, false]> : tensor<4xi1
+  // CHECK-NOT: tt.call @__triton_consan_verify_barrier_can_init
+  // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
+  // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
+  // CHECK-NOT: tt.call @__triton_consan_commit_accesses
+  // CHECK: %[[FULL:.*]]:6 = amdg.extract_tensor_descriptor_fields %arg1
+  // CHECK: %[[FULL_ZERO:.*]] = arith.constant 0 : i32
+  // CHECK: %[[FULL_PRED:.*]] = arith.cmpi ne, %[[FULL]]#5, %[[FULL_ZERO]] : i32
+  // CHECK: %[[FULL_MASK:.*]] = arith.constant dense<[true, true, true, false]> : tensor<4xi1
+  // CHECK: tt.call @__triton_consan_verify_barrier_can_init{{.*}}(%{{[^,]+}}, %[[FULL_PRED]],
+  // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
+  // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
+  // CHECK: %[[COMMIT_PRED:.*]] = arith.constant true
+  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}(%{{[^,]+}}, %[[COMMIT_PRED]],
+  // CHECK: amdg.async_tdm_fused_copy_global_to_local
+  tt.func public @fused_tdm_partial_same_destination(%half: !tt.tensordesc<16x32xf16, #shared>, %full: !tt.tensordesc<32x32xf16, #shared>) {
+    %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    %barrier = ttg.local_alloc {allocation.offset = 1024 : i32} : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    amdg.init_barrier %barrier, 1 : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    %token = amdg.async_tdm_fused_copy_global_to_local %half, %full into %tile, %tile {warp_used_hints = array<i32: 3, 12>} : !tt.tensordesc<16x32xf16, #shared>, !tt.tensordesc<32x32xf16, #shared> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>, !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// The destination tile is selected at runtime using ttg.memdesc_index.
+// Check that ConSan treats the TDM load as a write to the first 16 rows
+// and the local load as a read of all 32 rows of the selected tile.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 4096 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK-LABEL: @tdm_partial_load_dynamic_tile
+  // CHECK: %[[HALF0:.*]] = arith.constant dense<[true, false, false, false]> : tensor<4xi1
+  // CHECK: %[[ACTIVE0:.*]] = arith.andi %[[HALF0]],
+  // CHECK: %[[FIRST:.*]] = arith.ori %{{.*}}, %[[ACTIVE0]] :
+  // CHECK: %[[HALF1:.*]] = arith.constant dense<[false, false, true, false]> : tensor<4xi1
+  // CHECK: %[[ACTIVE1:.*]] = arith.andi %[[HALF1]],
+  // CHECK: %[[WRITE_MASK:.*]] = arith.ori %[[FIRST]], %[[ACTIVE1]] :
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[WRITE_MASK]],
+  // CHECK: amdg.async_tdm_copy_global_to_local
+  // CHECK: %[[TILE0:.*]] = arith.constant dense<[true, true, false, false]> : tensor<4xi1
+  // CHECK: %[[ACTIVE0:.*]] = arith.andi %[[TILE0]],
+  // CHECK: %[[FIRST:.*]] = arith.ori %{{.*}}, %[[ACTIVE0]] :
+  // CHECK: %[[TILE1:.*]] = arith.constant dense<[false, false, true, true]> : tensor<4xi1
+  // CHECK: %[[ACTIVE1:.*]] = arith.andi %[[TILE1]],
+  // CHECK: %[[READ_MASK:.*]] = arith.ori %[[FIRST]], %[[ACTIVE1]] :
+  // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[READ_MASK]],
+  // CHECK: ttg.local_load
+  tt.func public @tdm_partial_load_dynamic_tile(%desc: !tt.tensordesc<16x32xf16, #shared>, %index: i32) {
+    %tiles = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<2x32x32xf16, #shared, #smem, mutable>
+    %tile = ttg.memdesc_index %tiles[%index] : !ttg.memdesc<2x32x32xf16, #shared, #smem, mutable> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    %token = amdg.async_tdm_copy_global_to_local %desc into %tile : !tt.tensordesc<16x32xf16, #shared> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    %value = ttg.local_load %tile : !ttg.memdesc<32x32xf16, #shared, #smem, mutable> -> tensor<32x32xf16, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// The TDM descriptor has shape 1x16x32, and the destination is a 32x32
+// slice of a padded buffer starting at row 32. Check that ConSan treats
+// the write to rows 32-47 and the subsequent read of rows 48-63 as
+// accesses to disjoint memory regions.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#desc_layout = #ttg.padded_shared<[32:+8] {order = [2, 1, 0], shape = [1, 16, 32]}>
+#shared = #ttg.padded_shared<[32:+8] {order = [1, 0], shape = [64, 32]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 5120 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK-LABEL: @tdm_partial_load_slice
+  // CHECK: %[[WRITE_MASK:.*]] = arith.constant dense<[true, false]> : tensor<2xi1
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[WRITE_MASK]],
+  // CHECK: amdg.async_tdm_copy_global_to_local
+  // CHECK: %[[READ_MASK:.*]] = arith.constant dense<[false, true]> : tensor<2xi1
+  // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[READ_MASK]],
+  // CHECK: ttg.local_load
+  tt.func public @tdm_partial_load_slice(%desc: !tt.tensordesc<1x16x32xf16, #desc_layout>) {
+    %buffer = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>
+    %tile = ttg.memdesc_subslice %buffer [32, 0] : !ttg.memdesc<64x32xf16, #shared, #smem, mutable> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable, 64x32>
+    %second = ttg.memdesc_subslice %tile [16, 0] : !ttg.memdesc<32x32xf16, #shared, #smem, mutable, 64x32> -> !ttg.memdesc<16x32xf16, #shared, #smem, mutable, 64x32>
+    %token = amdg.async_tdm_copy_global_to_local %desc into %tile : !tt.tensordesc<1x16x32xf16, #desc_layout> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable, 64x32>
+    %value = ttg.local_load %second : !ttg.memdesc<16x32xf16, #shared, #smem, mutable, 64x32> -> tensor<16x32xf16, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
 // Direct-to-LDS buffer loads participate in ordinary asynchronous-copy
 // commit groups instead of being treated as synchronous shared-memory writes.
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>

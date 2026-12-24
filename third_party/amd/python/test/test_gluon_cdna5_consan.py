@@ -687,6 +687,55 @@ def test_consan_tdm_load_store_combined(FAILURE):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize(
+    ("mode", "use", "valid"),
+    [
+        ("single", "read_second", True),
+        ("single", "read_first", False),
+        ("fused_half", "read_second", True),
+        ("fused_half", "read_first", False),
+        ("fused_half", "store_second", True),
+        ("fused_full", "read_second", False),
+    ],
+)
+def test_tdm_partial_load(mode, use, valid):
+    """
+    A TDM load writes only to the first half of a shared-memory tile. The second
+    half can be used while the load is pending, but the first half cannot.
+
+    The fused operation contains two loads into the same shared-memory tile:
+    one writes the first half and the other writes the entire tile. Their
+    predicates enable only one load at a time.
+
+    Reading the second half before waiting for completion is safe when only
+    the first load is enabled, but is a race when the second load is enabled.
+    """
+    stderr = _run_consan_subprocess("tdm_partial_load", mode, use)
+    if valid:
+        assert not stderr, stderr
+    else:
+        assert "Accessing buffer with pending access. Pending access type: async_tdm_global_to_shared" in stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("read_first", [False, True])
+def test_ws_tdm_partial_load(read_first):
+    """
+    One partition issues a TDM load into the first half of a shared-memory tile
+    and then signals a barrier. Another partition waits on this barrier and reads
+    one half of the tile, without waiting for the load to complete.
+
+    Reading the second half is safe because the load does not write to it.
+    Reading the first half is a race.
+    """
+    stderr = _run_consan_subprocess("ws_tdm_partial_load", read_first)
+    if read_first:
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
+    else:
+        assert not stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_consan_tdm_cross_partition(FAILURE):
     """

@@ -534,6 +534,24 @@ composePaddedLayout(const TargetFeatures &targetFeatures, int opIdx,
   return {};
 }
 
+tt::amdgpu::TDMDescriptorFields
+tt::amdgpu::extractTDMDescriptorFields(OpBuilder &builder, Location loc,
+                                       Value desc) {
+  auto type = cast<TensorDescType>(desc.getType());
+  unsigned rank = type.getShape().size();
+  SmallVector<Type> types{PointerType::get(
+      type.getSignlessBlockType().getElementType(), PtrAddrSpace::Global)};
+  types.append(rank, builder.getI32Type());
+  types.append(rank, builder.getI64Type());
+  types.push_back(builder.getI32Type());
+
+  auto op = ExtractTensorDescriptorFieldsOp::create(builder, loc, types, desc);
+  auto fields = op.getResults();
+  return {fields.front(), fields.slice(1, rank),
+          llvm::to_vector_of<Value>(fields.slice(1 + rank, rank)),
+          fields.back()};
+}
+
 Value createUpdateTDMDescriptorOp(OpBuilder &builder, Location loc, Value desc,
                                   ValueRange addOffsets, Value pred) {
   auto updateOp = mlir::triton::amdgpu::UpdateTensorDescriptorOp::create(

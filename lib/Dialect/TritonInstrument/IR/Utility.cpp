@@ -921,7 +921,7 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
   if (failed(solver->initializeAndRun(module)))
     return failure();
 
-  SmallVector<std::pair<Value, RegionInfo>> candidates[numMemTypes];
+  SmallVector<std::tuple<Value, Type, RegionInfo>> candidates[numMemTypes];
   DenseSet<Value> seenValues;
   auto collectCandidates = [&](Value value) {
     SmallVector<Value> pending = {value};
@@ -940,12 +940,25 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
       if (!memType)
         continue;
       candidates[static_cast<int>(*memType)].push_back(
-          {current, analysis->getLatticeElement(current)->getValue()});
+          {current, type, analysis->getRegionInfo(current)});
       if (auto select = current.getDefiningOp<arith::SelectOp>())
         pending.append({select.getTrueValue(), select.getFalseValue()});
     }
   };
-  SmallVector<BufferRegion> staticSharedRegions;
+
+  SmallVector<BufferRegion> effectRegions;
+  auto collectPartialAccess = [&](Value value, Type accessType) {
+    RegionInfo info = analysis->getRegionInfo(value);
+    RegionInfo::ViewList views;
+    for (const BufferRegionView &view : info.views) {
+      BufferRegionView part = analysis->getSubView(accessType, view);
+      effectRegions.push_back(part.region);
+      views.insert(part);
+    }
+    info.views.swap(views);
+    candidates[static_cast<int>(MemType::SHARED_MEM)].push_back(
+        {value, accessType, std::move(info)});
+  };
   unsigned numCTAs = lookupNumCTAs(module);
   entryPoint.walk([&](Operation *op) {
     for (const MemoryAccess &access : getMemoryAccesses(op))
@@ -964,11 +977,15 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
       return;
     for (const auto &barrier : info->barriers)
       collectCandidates(barrier.barrier);
-    for (const auto &effect : info->operandEffects)
+    for (const auto &effect : info->operandEffects) {
       if (auto *buffer =
               std::get_if<MemEffectsOpInfo::Effects::StaticSharedBuffer>(
                   &effect.buffer))
-        staticSharedRegions.push_back(buffer->getRegion(numCTAs));
+        effectRegions.push_back(buffer->getRegion(numCTAs));
+      else if (Value value = std::get<Value>(effect.buffer);
+               effect.accessType != value.getType())
+        collectPartialAccess(value, effect.accessType);
+    }
   });
 
   analysis->calculateUsedBufferRegions(entryPoint);
@@ -983,7 +1000,7 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
     SmallVector<BufferRegion> regions =
         analysis->getAllUsedBufferRegions(regionType);
     if (memType == MemType::SHARED_MEM) {
-      llvm::append_range(regions, staticSharedRegions);
+      llvm::append_range(regions, effectRegions);
       // TMA messages define independently completed regions. Register tiles
       // select lanes from this partition without subdividing them further.
       for (const auto &[key, accesses] : bufferAccessRegions) {
@@ -1013,7 +1030,7 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
       }
     }
 
-    for (const auto &[value, regionInfo] : candidates[iMemType]) {
+    for (const auto &[value, accessType, regionInfo] : candidates[iMemType]) {
       BufferStateCandidates stateCandidates;
       stateCandidates.unknown = regionInfo.isUnknown();
       for (const BufferRegionView &view : regionInfo.views) {
@@ -1048,14 +1065,16 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
         return std::tie(lhs.baseOffset, lhs.ctaMask) <
                std::tie(rhs.baseOffset, rhs.ctaMask);
       });
-      bufferCandidates[iMemType].try_emplace(value, std::move(stateCandidates));
+      bufferCandidates[iMemType].try_emplace({value, accessType},
+                                             std::move(stateCandidates));
     }
   }
   // Keep descriptor tracking when every issuer covers its full footprint.
   bufferAccessRegions.remove_if([&](const auto &entry) {
+    Value buffer = entry.first.second;
     const auto &candidates =
         bufferCandidates[static_cast<int>(MemType::SHARED_MEM)].at(
-            entry.first.second);
+            {buffer, buffer.getType()});
     return llvm::all_of(entry.second, [&](const auto &access) {
       auto [candidateIndex, mask] = getBufferAccessState(access, candidates);
       return mask == candidates.cases[candidateIndex].mask;

@@ -314,7 +314,8 @@ struct AuxDataMap {
   // used to build each plan so static scratch can select its mask directly.
   triton::BufferStatePlan bufferStatePlans[numMemTypes];
   SmallVector<triton::BufferRegion> bufferRegions[numMemTypes];
-  DenseMap<Value, BufferStateCandidates> bufferCandidates[numMemTypes];
+  DenseMap<std::pair<Value, Type>, BufferStateCandidates>
+      bufferCandidates[numMemTypes];
   // Operation-specific footprints retain the correlation between an issuing
   // CTA, each physical target, and the selected descriptor candidate.
   DenseMap<std::pair<Operation *, Value>, SmallVector<BufferAccessRegion>>

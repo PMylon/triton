@@ -20,6 +20,16 @@ LogicalResult createSchedBarrier(OpBuilder &builder, Location loc,
 void createWarpPipelineBorder(OpBuilder &builder, Location loc,
                               StringRef marker, int priority,
                               StringRef scheduleHint, int delay);
+
+struct TDMDescriptorFields {
+  Value base;
+  ValueRange bounds;
+  SmallVector<Value> strides;
+  Value predicate;
+};
+
+TDMDescriptorFields extractTDMDescriptorFields(OpBuilder &builder, Location loc,
+                                               Value desc);
 } // namespace mlir::triton::amdgpu
 
 inline void dumpScheduleDebug(triton::CoarseSchedule &schedule,

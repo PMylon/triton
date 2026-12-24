@@ -55,12 +55,17 @@ struct MemEffectsOpInfo {
     bool isTensorCoreARead = false;
     std::optional<gpu::SharedKind> sharedKind;
     std::variant<Value, StaticSharedBuffer> buffer;
+    // Type of the region read or written by this access. Defaults to the
+    // buffer's type, but may describe a smaller region for partial accesses.
+    Type accessType;
+    // Optional operand that supplies the predicate for this memory access.
+    Value predicateSource;
     std::string operandName = "";
 
     Effects(RW rw, Value buf, std::string operandName = "",
             std::optional<gpu::SharedKind> sharedKind = std::nullopt)
         : rw(rw), sharedKind(sharedKind), buffer(buf),
-          operandName(operandName) {}
+          accessType(buf.getType()), operandName(operandName) {}
 
     Effects(RW rw, StaticSharedBuffer buffer,
             std::string operandName = "Scratch")
@@ -163,6 +168,14 @@ public:
 
   virtual Value getIssuerCTAPred(ImplicitLocOpBuilder &b,
                                  Operation *op) const = 0;
+
+  // Some operations can enable or disable individual memory accesses.
+  // Return the predicate for this access, or null if the operation's
+  // predicate alone determines whether it occurs.
+  virtual Value getEffectPred(ImplicitLocOpBuilder &b,
+                              const MemEffectsOpInfo::Effects &effect) const {
+    return nullptr;
+  }
 
   // Publish shared-cluster state initialization through the target's native
   // cluster rendezvous, which may consist of multiple operations.

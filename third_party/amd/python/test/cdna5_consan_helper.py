@@ -1479,6 +1479,94 @@ def tdm_two_bufs_one_wait_kernel():
     kernel[(1, )](a, b, output, FAILURE=FAILURE, num_warps=4)
 
 
+def tdm_partial_load():
+    mode, use = sys.argv[2:4]
+
+    @gluon.jit
+    def kernel(source, output, load_half, MODE: ttgl.constexpr, USE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+        rows = ttgl.arange(0, 16, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        half_offsets = rows * 32 + cols
+        half = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(32, 32), strides=(32, 1),
+                                                         block_shape=(16, 32), layout=tile_layout)
+        full = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(32, 32), strides=(32, 1),
+                                                         block_shape=(32, 32), layout=tile_layout)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [32, 32], tile_layout)
+        tile.store(ttgl.full([32, 32], -5, ttgl.int32, layout))
+        if USE == "store_second":
+            ttgl.amd.cdna5.async_copy.shared_to_global(output + half_offsets, tile.slice(16, 16, dim=0))
+            ttgl.amd.cdna5.async_copy.commit_group()
+
+        if MODE == "single":
+            ttgl.amd.cdna5.tdm.async_load(half, [0, 0], tile)
+        else:
+            # Both loads write to the same tile, but only one of them is enabled.
+            half = ttgl.amd.cdna5.tdm.update_tensor_descriptor(half, pred=load_half != 0)
+            full = ttgl.amd.cdna5.tdm.update_tensor_descriptor(full, pred=load_half == 0)
+            ttgl.amd.cdna5.tdm.async_load_fused([(half, tile, 0b0011), (full, tile, 0b1100)])
+
+        if USE == "store_second":
+            ttgl.amd.cdna5.async_copy.wait_group(0)
+        else:
+            start: ttgl.constexpr = 0 if USE == "read_first" else 16
+            ttgl.store(output + half_offsets, tile.slice(start, 16, dim=0).load(layout))
+        ttgl.amd.cdna5.tdm.async_wait(0)
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        ttgl.store(output + 512 + rows * 32 + cols, tile.load(layout))
+
+    source = torch.arange(1, 1025, dtype=torch.int32, device="cuda")
+    output = torch.empty((1536, ), dtype=torch.int32, device="cuda")
+    kernel[(1, )](source, output, int(mode != "fused_full"), MODE=mode, USE=use, num_warps=4)
+    if mode != "fused_full" and use != "read_first":
+        unchanged = torch.full_like(source[:512], -5)
+        torch.testing.assert_close(output, torch.cat((unchanged, source[:512], unchanged)))
+
+
+def ws_tdm_partial_load():
+    read_first = sys.argv[2] == "True"
+
+    @gluon.jit
+    def producer(desc, tile, loaded, issued):
+        ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], tile, mbarrier=loaded)
+        ttgl.amd.cdna5.mbarrier.arrive(issued, count=1)
+
+    @gluon.jit
+    def consumer(output, tile, loaded, issued, layout: ttgl.constexpr, READ_FIRST: ttgl.constexpr):
+        ttgl.amd.cdna5.mbarrier.wait(issued, phase=0)
+        rows = ttgl.arange(0, 16, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        start: ttgl.constexpr = 0 if READ_FIRST else 16
+        ttgl.store(output + rows * 32 + cols, tile.slice(start, 16, dim=0).load(layout))
+        ttgl.amd.cdna5.mbarrier.wait(loaded, phase=0)
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        ttgl.store(output + 512 + rows * 32 + cols, tile.load(layout))
+
+    @gluon.jit
+    def kernel(source, output, READ_FIRST: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+        desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(16, 32), strides=(32, 1),
+                                                         block_shape=(16, 32), layout=tile_layout)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [32, 32], tile_layout)
+        tile.store(ttgl.full([32, 32], -5, ttgl.int32, layout))
+        bars = ttgl.allocate_shared_memory(ttgl.int64, [2, 1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
+        ttgl.amd.cdna5.mbarrier.init(bars.index(0), count=4)
+        ttgl.amd.cdna5.mbarrier.init(bars.index(1), count=128)
+        ttgl.warp_specialize([
+            (producer, (desc, tile, bars.index(0), bars.index(1))),
+            (consumer, (output, tile, bars.index(0), bars.index(1), layout, READ_FIRST)),
+        ], [4])
+
+    source = torch.arange(1, 513, dtype=torch.int32, device="cuda")
+    output = torch.empty((1536, ), dtype=torch.int32, device="cuda")
+    kernel[(1, )](source, output, READ_FIRST=read_first, num_warps=4)
+    if not read_first:
+        unchanged = torch.full_like(source, -5)
+        torch.testing.assert_close(output, torch.cat((unchanged, source, unchanged)))
+
+
 def ws_store_wait_load_failure():
     FAILURE = sys.argv[2] == "True"
     XBLOCK_C: ttgl.constexpr = ttgl.constexpr(XBLOCK)
@@ -1666,6 +1754,8 @@ if __name__ == "__main__":
     tests["ws_async_copy_overwrite"] = ws_async_copy_overwrite
     tests["ws_async_store_overwrite"] = ws_async_store_overwrite
     tests["async_copy_wait_pending_tdm"] = async_copy_wait_pending_tdm
+    tests["tdm_partial_load"] = tdm_partial_load
+    tests["ws_tdm_partial_load"] = ws_tdm_partial_load
     tests["async_copy_mbarrier_completion"] = async_copy_mbarrier_completion
     tests["async_copy_mbarrier_warp_specialized"] = async_copy_mbarrier_warp_specialized
     tests["async_copy_mbarrier_storage"] = async_copy_mbarrier_storage

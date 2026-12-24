@@ -243,7 +243,7 @@ FailureOr<Value> createBufferStateMask(ImplicitLocOpBuilder &b,
       Value selectedValue = buffer;
       while (auto select = selectedValue.getDefiningOp<arith::SelectOp>()) {
         auto matchesArm = [&](Value arm) {
-          auto it = candidateMap.find(arm);
+          auto it = candidateMap.find({arm, arm.getType()});
           return it == candidateMap.end() || it->second.unknown ||
                  llvm::any_of(
                      it->second.cases,
@@ -1357,7 +1357,7 @@ private:
               : owners;
     };
 
-    auto materializeBuffer = [&](Value buf, Value recipients,
+    auto materializeBuffer = [&](Value buf, Type accessType, Value recipients,
                                  bool selectBarrierStorage)
         -> FailureOr<SmallVector<MaterializedEffect>> {
       auto accesses = auxData.bufferAccessRegions.find({op, buf});
@@ -1372,7 +1372,7 @@ private:
         materialized.memType = MemType::SHARED_MEM;
       auto &candidateMap =
           auxData.bufferCandidates[static_cast<int>(materialized.memType)];
-      auto candidateIt = candidateMap.find(buf);
+      auto candidateIt = candidateMap.find({buf, accessType});
       if (candidateIt == candidateMap.end()) {
         op->emitError("missing buffer-region candidates for memdesc");
         return failure();
@@ -1508,6 +1508,7 @@ private:
     };
 
     for (const auto &effect : opInfo->operandEffects) {
+      Value effectPred = tti::maybeAnd(b, pred, hooks.getEffectPred(b, effect));
       int effectThread = thread;
       if (effect.isTensorCoreARead && auxData.threadLayout.hasTCAReadThreads())
         effectThread = baseThread + auxData.threadLayout.tcAReadThreadOffset;
@@ -1528,7 +1529,8 @@ private:
            }));
       bool selectBarrierStorage = !isBarrierLifecycle || invalidatesBarriers;
       auto effects =
-          buf ? materializeBuffer(*buf, defaultEffectCTAs, selectBarrierStorage)
+          buf ? materializeBuffer(*buf, effect.accessType, defaultEffectCTAs,
+                                  selectBarrierStorage)
               : materializeStaticBuffer(
                     std::get<MemEffectsOpInfo::Effects::StaticSharedBuffer>(
                         effect.buffer),
@@ -1543,10 +1545,10 @@ private:
         auto verifyWrite = [&] {
           // Each CTA checks its own scratch before the intrinsic cluster
           // barrier makes the writes visible to peer readers.
-          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
+          addWriteChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                          effectThread, effect.operandName, effectCTAs,
                          effect.sharedKind, opInfo->commitKind);
-          addReadChecks(b, funcBuilder, op, bufferMask, pred, memType,
+          addReadChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                         effectThread, effect.operandName, effectCTAs,
                         opInfo->commitKind);
         };
@@ -1556,10 +1558,10 @@ private:
             verifyWrite();
             invalidatedBarrier = true;
             funcBuilder.createInvalidateBarrierStorageCall(
-                b, materialized.barrierCTAs, pred, op);
+                b, materialized.barrierCTAs, effectPred, op);
           } else {
             funcBuilder.createVerifyBarrierMemoryAvailableCall(
-                b, materialized.barrierCTAs, pred, op);
+                b, materialized.barrierCTAs, effectPred, op);
           }
         }
 
@@ -1567,26 +1569,26 @@ private:
           if (effect.sharedKind == ttg::SharedKind::Async) {
             funcBuilder.createVerifyProxyAccessCall(
                 b, bufferMask, baseThread, effect.rw == RW::Write,
-                effect.operandName, pred, op, effectCTAs);
+                effect.operandName, effectPred, op, effectCTAs);
           } else {
             Value readCTAs =
                 buf ? effectCTAs : getScratchReadCTAs(b, op, effectCTAs);
             funcBuilder.createSetProxyAccessCall(
-                b, bufferMask, baseThread, effect.rw == RW::Write, pred, op,
-                readCTAs, materialized.bufferIndex);
+                b, bufferMask, baseThread, effect.rw == RW::Write, effectPred,
+                op, readCTAs, materialized.bufferIndex);
           }
         }
         if (effect.rw == RW::Read) {
           // For op that is reading, we only need to check if anything else
           // is writing to the same buffer.
-          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
+          addWriteChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                          effectThread, effect.operandName, effectCTAs,
                          effect.sharedKind, opInfo->commitKind);
           if (opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier) {
             funcBuilder.createSetReadVisibilityCall(
                 b, bufferMask, effectThread,
-                getThreadPeersMask(effectThread, auxData.threadLayout), pred,
-                memType, op, effectCTAs, materialized.bufferIndex);
+                getThreadPeersMask(effectThread, auxData.threadLayout),
+                effectPred, memType, op, effectCTAs, materialized.bufferIndex);
           }
         } else {
           materializedWrites.push_back(materialized);
@@ -1601,7 +1603,7 @@ private:
               writer = baseThread;
             funcBuilder.createPublishWriteVisibilityCall(
                 b, bufferMask, getThreadPeersMask(thread, auxData.threadLayout),
-                pred, memType, op, effectCTAs, writer);
+                effectPred, memType, op, effectCTAs, writer);
           }
         }
         if (opInfo->trackingKind ==
@@ -1610,9 +1612,11 @@ private:
           if (effect.rw == RW::Write &&
               opInfo->commitKind == CommitKind::AsyncCp)
             funcBuilder.createPublishWriteVisibilityCall(
-                b, bufferMask, /*threadMask=*/0, pred, memType, op, effectCTAs);
-          funcBuilder.createStageAccessForCommitCall(
-              b, bufferMask, baseThread, pred, memType, opInfo->commitKind, op);
+                b, bufferMask, /*threadMask=*/0, effectPred, memType, op,
+                effectCTAs);
+          funcBuilder.createStageAccessForCommitCall(b, bufferMask, baseThread,
+                                                     effectPred, memType,
+                                                     opInfo->commitKind, op);
         }
       }
     }
@@ -1631,8 +1635,9 @@ private:
             recipientCTAs, nullptr, /*directed=*/true);
       Value completionBufferMask;
       if (thread != baseThread) {
-        auto completions = materializeBuffer(barrier, recipientCTAs,
-                                             /*selectBarrierStorage=*/false);
+        auto completions =
+            materializeBuffer(barrier, barrier.getType(), recipientCTAs,
+                              /*selectBarrierStorage=*/false);
         if (failed(completions))
           return failure();
         assert(completions->size() == 1);

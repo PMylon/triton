@@ -1,5 +1,6 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "Utility.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -34,6 +35,16 @@ static int getNumPartitionThreads(Operation *op) {
   auto mod = op->getParentOfType<ModuleOp>();
   return ttg::lookupNumWarps(op) *
          ttg::TritonGPUDialect::getThreadsPerWarp(mod);
+}
+
+// A TDM load writes the descriptor's block into the start of the destination.
+// If the block is smaller, model the write as a subview of the destination
+// with the block's shape.
+static Type getTDMLoadAccessType(Value desc, Value dest) {
+  auto destTy = cast<ttg::MemDescType>(dest.getType());
+  auto blockShape = cast<triton::TensorDescType>(desc.getType()).getShape();
+  return destTy.cloneWith(blockShape.take_back(destTy.getRank()),
+                          destTy.getElementType());
 }
 
 class AMDConSanHooks : public tti::ConSanTargetHooks {
@@ -120,6 +131,18 @@ public:
     return nullptr;
   }
 
+  Value getEffectPred(ImplicitLocOpBuilder &b,
+                      const MemEffectsOpInfo::Effects &effect) const override {
+    if (!effect.predicateSource)
+      return nullptr;
+    assert(isa<triton::TensorDescType>(effect.predicateSource.getType()) &&
+           "Expected a TDM descriptor as the predicate source");
+    auto fields =
+        ttag::extractTDMDescriptorFields(b, b.getLoc(), effect.predicateSource);
+    return arith::CmpIOp::create(b, arith::CmpIPredicate::ne, fields.predicate,
+                                 arith::ConstantIntOp::create(b, 0, 32));
+  }
+
   // The native cluster barrier synchronizes execution only. The fences make
   // CTA0's state initialization and lock release visible before other CTAs
   // acquire the lock.
@@ -155,6 +178,22 @@ public:
     bool isAsyncCopy = isAsyncStore || isa<ttag::BufferLoadToLocalOp>(op);
     if (isAsyncCopy || isTMAOp(op)) {
       MemEffectsOpInfo info = *ConSanTargetHooks::getMemEffectsOpInfo(op);
+      if (auto load = dyn_cast<ttag::AsyncTDMCopyGlobalToLocalOp>(op)) {
+        info.operandEffects.front().accessType =
+            getTDMLoadAccessType(load.getDesc(), load.getResult());
+      } else if (auto fused =
+                     dyn_cast<ttag::AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
+        // Members may share a destination but differ in size and predicate, so
+        // each one needs its own effect.
+        info.operandEffects.clear();
+        for (auto [desc, dest] :
+             llvm::zip_equal(fused.getDescs(), fused.getDests())) {
+          auto &effect = info.operandEffects.emplace_back(
+              triton::RW::Write, dest, "", ttg::SharedKind::Generic);
+          effect.accessType = getTDMLoadAccessType(desc, dest);
+          effect.predicateSource = desc;
+        }
+      }
       Value barrier;
       if (auto barrierOp = dyn_cast<ttg::MBarrierOpInterface>(op))
         barrier = barrierOp.getBarrier();
