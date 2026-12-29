@@ -74,7 +74,9 @@ struct MemEffectsOpInfo {
   };
   struct BarrierInfo {
     Value barrier;
-    Value pred;
+    // Optional operand that supplies the predicate
+    // (resolved by getPredicate()).
+    Value predicateSource;
     int count;
     BarrierTrackingMode trackingMode = BarrierTrackingMode::Frontier;
     int txCount = 0;
@@ -92,6 +94,9 @@ struct MemEffectsOpInfo {
   Value pred;
   SmallVector<Effects> operandEffects;
   bool implicitCommit = false;
+  // Number of hardware instructions the operation issues. Set only if its
+  // waits count instructions.
+  std::optional<int> numInstructions;
 };
 
 struct BarrierInitInfo {
@@ -119,6 +124,10 @@ struct WaitOpInfo {
   bool transferReads;
   // If true, the wait also completes accesses not yet committed to a group.
   bool includeStaged = false;
+};
+
+struct TMAWaitInfo {
+  int pendingInstructions;
 };
 
 struct AsyncProxyFenceInfo {
@@ -155,6 +164,10 @@ public:
 
   virtual SmallVector<WaitOpInfo> getWaitOpInfo(Operation *op) const = 0;
 
+  virtual std::optional<TMAWaitInfo> getTMAWaitInfo(Operation *op) const {
+    return std::nullopt;
+  }
+
   virtual std::optional<AsyncProxyFenceInfo>
   getAsyncProxyFenceInfo(Operation *op) const {
     return std::nullopt;
@@ -169,12 +182,11 @@ public:
   virtual Value getIssuerCTAPred(ImplicitLocOpBuilder &b,
                                  Operation *op) const = 0;
 
-  // Some operations can enable or disable individual memory accesses.
-  // Return the predicate for this access, or null if the operation's
-  // predicate alone determines whether it occurs.
-  virtual Value getEffectPred(ImplicitLocOpBuilder &b,
-                              const MemEffectsOpInfo::Effects &effect) const {
-    return nullptr;
+  // Extract the i1 predicate for a memory access or barrier arrival from a
+  // non-i1 operand.
+  virtual Value extractPredicate(ImplicitLocOpBuilder &b,
+                                 Value predicateSource) const {
+    llvm_unreachable("target must implement predicate extraction");
   }
 
   // Publish shared-cluster state initialization through the target's native
@@ -228,16 +240,12 @@ public:
     return {};
   }
 
-  // Returns true for commit kinds whose ops complete in issue order within a
-  // warp. ConSan's thread model tracks one logical
-  // thread per WS partition, so it cannot distinguish intra-warp ordering from
-  // cross-warp races inside the same partition. For such kinds, the
-  // outstanding-commit check excludes the calling thread's own column, avoiding
-  // intra-partition false positives while still detecting cross-partition
-  // races.
-  virtual bool isOrderedCommitKind(CommitKind::Kind kind) const {
-    return false;
-  }
+  // Whether TMA operations issued by the same warp complete in issue order.
+  // ConSan models one logical TMA thread per WS partition, so it cannot
+  // distinguish intra-warp from cross-warp accesses within a partition.
+  // To avoid false positives, ConSan applies this ordering to TMA operations
+  // within each partition while still detecting cross-partition races.
+  virtual bool hasOrderedTMA() const { return false; }
 
   virtual SmallVector<CommitKind::Kind>
   getRequiredCommitKinds(ModuleOp module) const = 0;

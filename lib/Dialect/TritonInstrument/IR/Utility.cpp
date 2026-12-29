@@ -731,28 +731,35 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
     }
   }
 
-  auto createCommitTensor = [&](CommitKind::Kind commitKind) {
+  auto createCommitTensor = [&](RegionToValueMap &table, unsigned bitWidth) {
     unsigned numLanes = bufferStatePlans[(int)MemType::SHARED_MEM].numLanes;
     int numBufs = numLanes == 0 ? 0 : llvm::NextPowerOf2(numLanes - 1);
     if (numBufs == 0)
       return;
     // Commit-count tracking operates on base threads.
-    commits[commitKind].insert(
-        entryRegion,
-        createZeroInitStateTensor(
-            b, {numCTAs, numBufs, threadLayout.numBaseThreadSlots}, 8, fb));
-    passValueToWarpSpecialize(commits[commitKind].at(entryRegion),
-                              commits[commitKind]);
+    table.insert(entryRegion,
+                 createZeroInitStateTensor(
+                     b, {numCTAs, numBufs, threadLayout.numBaseThreadSlots},
+                     bitWidth, fb));
+    passValueToWarpSpecialize(table.at(entryRegion), table);
   };
 
   // Create write commits tensor for cp-async
   if (hasCpAsync(module)) {
-    createCommitTensor(CommitKind::AsyncCp);
+    createCommitTensor(commits[CommitKind::AsyncCp], /*bitWidth=*/8);
   }
 
   for (auto kind : hooks.getRequiredCommitKinds(module))
     if (commits[kind].empty())
-      createCommitTensor(kind);
+      createCommitTensor(commits[kind], /*bitWidth=*/8);
+
+  if (int maxPending = getMaxPendingTMAInstructions(module, hooks)) {
+    unsigned bitWidth = 8;
+    while (llvm::maxIntN(bitWidth) <= maxPending)
+      bitWidth *= 2;
+    createCommitTensor(tmaReadAges, bitWidth);
+    createCommitTensor(tmaWriteAges, bitWidth);
+  }
 
   // Create lock variable allocation
   Value lockVal = createLockVariable(b);
@@ -782,7 +789,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
       numCommitKinds += !commits[i].empty();
     int expected = estimateConSanCaptureCount(
         numActiveMemTypes, numMBarriers > 0, !clusterBarrierSlots.empty(),
-        numCommitKinds, hasAsyncProxyFenceTracking, directed);
+        numCommitKinds, hasTMAAges(), hasAsyncProxyFenceTracking, directed);
     assert(captureCounter == expected &&
            "capture count changed -- update estimateConSanCaptureCount if this "
            "is expected!");
@@ -1128,6 +1135,18 @@ void AuxDataMap::createInWarpSpecialize(
       map.insert(region, createFn(b));
     }
   });
+}
+
+int getMaxPendingTMAInstructions(ModuleOp module,
+                                 const ConSanTargetHooks &hooks) {
+  if (!hooks.hasOrderedTMA())
+    return 0;
+  int maxPending = 0;
+  module.walk([&](Operation *op) {
+    if (auto info = hooks.getTMAWaitInfo(op))
+      maxPending = std::max(maxPending, info->pendingInstructions);
+  });
+  return maxPending;
 }
 
 std::optional<DirectedFence> getDirectedFence(Operation *op) {

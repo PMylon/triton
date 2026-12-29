@@ -208,19 +208,23 @@ public:
   void createDirectedFenceCall(ImplicitLocOpBuilder &b, int thread,
                                DirectedFence kind, Operation *insertPoint);
   // verifyWriteVisibility: ensure the thread either sees the latest write or no
-  // other thread is writing the buffer.
+  // other thread is writing the buffer. If includeIssuerVisibility is set,
+  // also consider writes visible to the issuing base thread.
   void createVerifyWriteVisibilityCall(ImplicitLocOpBuilder &b,
                                        Value bufferMask, int thread,
                                        StringRef operandName, Value pred,
                                        MemType memType, Operation *insertPoint,
                                        Value effectCTAs,
-                                       std::optional<int> asyncIssuer);
+                                       std::optional<int> asyncIssuer,
+                                       bool includeIssuerVisibility);
   // verifyReadVisibility: ensure all reads from the buffer are visible to the
-  // thread.
+  // thread. If includeIssuerVisibility is set, also consider reads visible to
+  // the issuing base thread.
   void createVerifyReadVisibilityCall(ImplicitLocOpBuilder &b, Value bufferMask,
                                       int thread, StringRef operandName,
                                       Value pred, MemType memType,
-                                      Operation *insertPoint, Value effectCTAs);
+                                      Operation *insertPoint, Value effectCTAs,
+                                      bool includeIssuerVisibility);
   // copyWriteVisibility: replicate the write visibility bit of sourceThread to
   // every destination thread in destMask.
   void createCopyWriteVisibilityCall(ImplicitLocOpBuilder &b, int sourceThread,
@@ -236,6 +240,11 @@ public:
   void createPublishCTAVisibilityCall(ImplicitLocOpBuilder &b,
                                       uint64_t sourceMask, uint64_t destMask,
                                       MemType memType, Operation *insertPoint);
+  // publishCompletedTMA: make the issuer's completed TMA accesses visible
+  // to destMask. The wait may leave up to pendingInstructions in flight.
+  void createPublishCompletedTMACall(ImplicitLocOpBuilder &b, int issuer,
+                                     uint64_t destMask, int pendingInstructions,
+                                     Operation *insertPoint);
   // publishClusterVisibility: after a non-relaxed cluster barrier, make the
   // participating threads' synchronous facts visible across the cluster. A
   // top-level barrier includes every thread; a warp-specialized barrier is
@@ -291,17 +300,17 @@ public:
                                              Value pred, int thread,
                                              bool partitionScoped,
                                              Operation *insertPoint);
-  // stageAccessForCommit: mark the buffer as staged (value -1) in the
-  // outstanding commit table for this thread.
+  // stageAccessForCommit: mark the buffer as staged (value -1) in the table for
+  // this thread.
   void createStageAccessForCommitCall(ImplicitLocOpBuilder &b, Value bufferMask,
                                       int thread, Value pred, MemType memType,
-                                      CommitKind::Kind commitKind,
+                                      AuxDataMap::RegionToValueMap &table,
                                       Operation *insertPoint);
-  // commitAccesses: convert staged entries to 1 and increment outstanding
-  // commits greater than zero for the committing thread.
+  // commitAccesses: convert staged entries to 1 and add increment to entries
+  // greater than zero for the committing thread.
   void createCommitAccessesCall(ImplicitLocOpBuilder &b, int thread, Value pred,
-                                CommitKind::Kind commitKind,
-                                Operation *insertPoint);
+                                AuxDataMap::RegionToValueMap &table,
+                                Operation *insertPoint, int increment = 1);
   // clearOutstandingCommitsTransferWrites: clear entries farther than
   // outstandingNum from the thread and set write visibility for threads in
   // transferThreadMask. If includeStaged is true, also clear staged entries,
@@ -318,25 +327,12 @@ public:
       ImplicitLocOpBuilder &b, int thread, uint64_t transferThreadMask,
       int outstandingNum, Value pred, CommitKind::Kind commitKind,
       MemType memType, Operation *insertPoint, bool includeStaged = false);
-  // clearOutstandingCommitsTransferBoth: clear entries farther than
-  // outstandingNum from the thread and set both write and read visibility
-  // for threads in transferThreadMask.
-  // If only one visibility table exists, update that table.
-  // If includeStaged is true, also clear staged entries, which have not been
-  // committed to a group yet.
-  void createClearOutstandingCommitsTransferBothCall(
-      ImplicitLocOpBuilder &b, int thread, uint64_t transferThreadMask,
-      int outstandingNum, Value pred, CommitKind::Kind commitKind,
-      MemType memType, Operation *insertPoint, bool includeStaged = false);
   // checkOutstandingCommits: assert that the outstanding commit row for the
   // buffer is zero before the access described by pendingAccessType.
-  // When excludeSelf is true, the calling thread's own column is masked out
-  // so that only other partitions' outstanding commits are checked.
   void createCheckOutstandingCommitsCall(
       ImplicitLocOpBuilder &b, Value bufferMask, int thread,
       StringRef pendingAccessType, Value pred, MemType memType,
-      CommitKind::Kind commitKind, Operation *insertPoint, Value effectCTAs,
-      bool excludeSelf = false);
+      CommitKind::Kind commitKind, Operation *insertPoint, Value effectCTAs);
 
 private:
   void createInvalidateBarrierStateCallImpl(ImplicitLocOpBuilder &b,

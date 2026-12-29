@@ -2,7 +2,6 @@
 #include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
-#include "amd/lib/TritonAMDGPUToLLVM/TDMUtility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "amd/lib/TritonAMDGPUTransforms/Utility.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -618,13 +617,9 @@ void updateWaitCount(WaitType waitOp,
     // Replace amdg.async_tdm_wait (counts TDM operations) with
     // amdg.async_tdm_intrinsic_wait (counts TDM intrinsics)
     auto tokens = waitOp.getAsyncToken();
-    auto origNum = waitOp.getNum();
     rewriter.setInsertionPointAfter(waitOp);
-    auto newOp = rewriter.replaceOpWithNewOp<amdgpu::AsyncTDMIntrinsicWait>(
-        waitOp, tokens, waitCnt);
-    // Preserve the original TDM operation count so downstream passes
-    // (e.g. ConcurrencySanitizer) can still access it after this lowering.
-    newOp->setAttr("ttg.num_tdm_ops", rewriter.getI32IntegerAttr(origNum));
+    rewriter.replaceOpWithNewOp<amdgpu::AsyncTDMIntrinsicWait>(waitOp, tokens,
+                                                               waitCnt);
   } else {
     llvm_unreachable("Unsupported wait type");
   }
@@ -690,52 +685,7 @@ struct TritonAMDGPUUpdateAsyncWaitCountPass
         return found->second;
       }
 
-      auto v = [&]() -> int {
-        using namespace triton::amdgpu;
-        if (auto copyOp = dyn_cast<AsyncTDMCopyGlobalToLocalOp>(op)) {
-          int numWarps = ttg::lookupNumWarps(op);
-          // Count what the lowering emits: it distributes the copy over the
-          // descriptor's per-CTA block shape and shared layout. These differ
-          // from the destination's when it is one piece of a partitioned
-          // buffer (plain descriptor layout). Descriptors without a layout
-          // fall back to the destination's.
-          // warp_used_hint changes descriptor layout, not the number of static
-          // TDM instructions. Count the sequence sized by numWarps.
-          auto descTy = copyOp.getDesc().getType();
-          Attribute encoding = descTy.getSharedLayout();
-          SmallVector<int64_t> shape;
-          if (encoding) {
-            shape = ttg::getShapePerCTA(encoding, descTy.getShape());
-          } else {
-            auto smemTy = copyOp.getResult().getType();
-            encoding = smemTy.getEncoding();
-            shape = llvm::to_vector(smemTy.getShape());
-          }
-          auto [_, numInstr] =
-              mlir::LLVM::AMD::distributeTDMWarpsAlignToPartition(
-                  shape, numWarps, encoding);
-          return numInstr;
-        } else if (isa<AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
-          return 1;
-        } else if (auto copyOp = dyn_cast<AsyncTDMCopyLocalToGlobalOp>(op)) {
-          auto smemTy = copyOp.getSrc().getType();
-          int numWarps = ttg::lookupNumWarps(op);
-          auto [_, numInstr] =
-              mlir::LLVM::AMD::distributeTDMWarpsAlignToPartition(
-                  smemTy.getShape(), numWarps, smemTy.getEncoding());
-          return numInstr;
-        } else if (auto scatterOp = dyn_cast<AsyncTDMScatterOp>(op)) {
-          return mlir::LLVM::AMD::getTDMGatherScatterIntrinsicCount(
-              cast<RankedTensorType>(scatterOp.getDstRowIndices().getType()),
-              scatterOp.getSrc().getType());
-        } else if (auto gatherOp = dyn_cast<AsyncTDMGatherOp>(op)) {
-          return mlir::LLVM::AMD::getTDMGatherScatterIntrinsicCount(
-              cast<RankedTensorType>(gatherOp.getSrcRowIndices().getType()),
-              gatherOp.getDst().getType());
-        } else {
-          return 0;
-        }
-      }();
+      int v = triton::amdgpu::getNumTDMInstructions(op);
       tdmIntrinsicCountCache[op] = v;
       return v;
     };

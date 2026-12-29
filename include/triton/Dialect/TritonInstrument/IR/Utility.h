@@ -13,6 +13,7 @@
 #include "llvm/Support/MathExtras.h"
 
 #include <array>
+#include <cassert>
 
 namespace mlir::triton::gpu {
 class GlobalScratchAllocOp;
@@ -56,6 +57,9 @@ constexpr int kBarrierBaseCaptures = 3;
 // exist and the memory type has buffers).
 constexpr int kBarrierTrackingCapturesPerMemType = 2;
 
+// tmaReadAges + tmaWriteAges (only when tracking TMA access ages).
+constexpr int kTMAAgeCaptures = 2;
+
 // The lock variable (always present).
 constexpr int kFixedCaptures = 1;
 
@@ -68,9 +72,10 @@ constexpr int kCaptureSizeBytes = 8;
 /// \p hasMBarriers       Whether mbarriers exist in the module.
 /// \p hasClusterBarriers Whether cluster barriers exist in the module.
 /// \p numCommitKinds     Number of distinct commit kinds required.
+/// \p hasTMAAges         Whether the ages of TMA accesses are tracked.
 inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
                                       bool hasClusterBarriers,
-                                      int numCommitKinds,
+                                      int numCommitKinds, bool hasTMAAges,
                                       bool hasAsyncProxyFenceTracking,
                                       bool directed) {
   int perMemType = kCapturesPerMemType * numActiveMemTypes;
@@ -85,9 +90,15 @@ inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
           : 0;
   if (hasMBarriers && hasAsyncProxyFenceTracking && directed)
     barrierCaptures += 2;
+  int ageCaptures = hasTMAAges ? kTMAAgeCaptures : 0;
   return perMemType + barrierCaptures + proxyFenceCaptures + kFixedCaptures +
-         numCommitKinds;
+         numCommitKinds + ageCaptures;
 }
+
+// Return the largest TMA wait count used to size the age tables,
+// or zero if age tracking is not needed.
+int getMaxPendingTMAInstructions(ModuleOp module,
+                                 const ConSanTargetHooks &hooks);
 
 enum class DirectedFence { Release, Acquire };
 std::optional<DirectedFence> getDirectedFence(Operation *op);
@@ -197,6 +208,10 @@ struct AuxDataMap {
     int numThreadSlots = 1;
 
     bool hasTMAThreads() const { return tmaThreadOffset >= 0; }
+    bool isTMAThread(int thread) const {
+      return hasTMAThreads() && thread >= tmaThreadOffset &&
+             thread < tmaThreadOffset + numBaseThreads;
+    }
     bool hasTCThreads() const { return tcThreadOffset >= 0; }
     bool hasTCAReadThreads() const { return tcAReadThreadOffset >= 0; }
     bool hasCLCThreads() const { return clcThreadOffset >= 0; }
@@ -309,6 +324,12 @@ struct AuxDataMap {
   RegionToValueMap commits[CommitKind::NumCommitKinds];
   bool hasAsyncCopyMbarriers = false;
 
+  // scratch, <C x B x P x i8> (wider for large wait counts)
+  // Ages of the latest TMA read and write per buffer and base thread.
+  // Age starts at 1 and increases by one per subsequent TMA instruction.
+  RegionToValueMap tmaReadAges;
+  RegionToValueMap tmaWriteAges;
+
   // State-lane plans and analysis-derived runtime-base, state-mask, and CTA
   // cases for each memdesc. bufferRegions preserves the ordered region list
   // used to build each plan so static scratch can select its mask directly.
@@ -356,6 +377,11 @@ struct AuxDataMap {
   ThreadLayout threadLayout;
 
   bool hasAsyncProxyFenceTracking = false;
+
+  bool hasTMAAges() const {
+    assert(tmaReadAges.empty() == tmaWriteAges.empty());
+    return !tmaReadAges.empty();
+  }
 
   LogicalResult populateAndPassToWarpSpecialize(ModuleOp module,
                                                 triton::FuncOp entryPoint,

@@ -2079,10 +2079,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shared = 65544 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 1 : i32} {
   // CHECK-LABEL: tt.func private @__triton_consan_commit_accesses
   // CHECK: %[[COMMITS:.*]] = tt.load
-  // CHECK: %[[PLUS_ONE:.*]] = arith.addi %[[COMMITS]], %{{.*}} : tensor<{{.*}}xi8
-  // CHECK: %[[MAX_AGE:.*]] = arith.constant dense<127> : tensor<{{.*}}xi8
-  // CHECK: %[[AT_MAX:.*]] = arith.cmpi eq, %[[COMMITS]], %[[MAX_AGE]]
-  // CHECK: %[[SATURATED:.*]] = arith.select %[[AT_MAX]], %[[COMMITS]], %[[PLUS_ONE]]
+  // CHECK: %[[LIMIT:.*]] = arith.constant dense<126> : tensor<{{.*}}xi8
+  // CHECK: %[[CLAMPED:.*]] = arith.minsi %[[COMMITS]], %[[LIMIT]]
+  // CHECK: %[[ONE:.*]] = arith.constant dense<1> : tensor<{{.*}}xi8
+  // CHECK: %[[SATURATED:.*]] = arith.addi %[[CLAMPED]], %[[ONE]]
   // CHECK: arith.select %{{.*}}, %[[SATURATED]], %[[COMMITS]]
   // CHECK-LABEL: @async_wait_count_above_max_age
   tt.func public @async_wait_count_above_max_age() {

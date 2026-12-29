@@ -30,6 +30,9 @@ struct TDMDescriptorFields {
 
 TDMDescriptorFields extractTDMDescriptorFields(OpBuilder &builder, Location loc,
                                                Value desc);
+
+// Number of TDM instructions issued per warp by this operation.
+int getNumTDMInstructions(Operation *op);
 } // namespace mlir::triton::amdgpu
 
 inline void dumpScheduleDebug(triton::CoarseSchedule &schedule,

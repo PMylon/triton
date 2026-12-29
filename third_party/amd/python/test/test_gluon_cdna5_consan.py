@@ -524,7 +524,7 @@ def test_ws_async_store_overwrite(mode, release):
         ("uninitialized", 4, "Barrier used before initialization or after invalidation"),
         ("store_not_covered", 4,
          "Accessing buffer with pending access. Pending access type: async_copy_shared_to_global"),
-        ("tdm_not_covered", 4, "Accessing buffer with pending access. Pending access type: async_tdm_global_to_shared"),
+        ("tdm_not_covered", 4, "Buffer being accessed has outstanding writes"),
     ],
 )
 def test_async_copy_mbarrier_completion(mode, num_warps, message):
@@ -625,8 +625,8 @@ def test_consan_tdm_store(FAILURE):
     stderr_str = _run_consan_subprocess("tdm_store_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding reads" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding reads' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"
@@ -643,8 +643,8 @@ def test_consan_tdm_load_no_barrier(FAILURE):
     stderr_str = _run_consan_subprocess("tdm_load_no_barrier_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding writes" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding writes' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"
@@ -661,8 +661,8 @@ def test_consan_tdm_two_bufs_one_wait(FAILURE):
     stderr_str = _run_consan_subprocess("tdm_two_bufs_one_wait_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding writes" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding writes' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"
@@ -679,8 +679,8 @@ def test_consan_tdm_load_store_combined(FAILURE):
     stderr_str = _run_consan_subprocess("tdm_load_store_combined_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding writes" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding writes' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"
@@ -714,7 +714,7 @@ def test_tdm_partial_load(mode, use, valid):
     if valid:
         assert not stderr, stderr
     else:
-        assert "Accessing buffer with pending access. Pending access type: async_tdm_global_to_shared" in stderr, stderr
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
@@ -736,19 +736,79 @@ def test_ws_tdm_partial_load(read_first):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "barrier"])
+def test_tdm_wait_count(mode):
+    """
+    A predicated-off TDM load still counts towards async_wait, but neither
+    writes to shared memory nor signals its mbarrier.
+    """
+    stderr = _run_consan_subprocess("tdm_wait_count", mode)
+    if mode == "enabled":
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
+    else:
+        assert not stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize(
+    ("mode", "release"),
+    [
+        ("unrelated", False),
+        ("unrelated", True),
+        ("overwrite", False),
+        ("overwrite", True),
+        ("handoff", False),
+        ("stored", False),
+    ],
+)
+def test_ws_tdm_completion(mode, release):
+    """
+    Check whether waiting on a TDM mbarrier makes the latest write to the
+    shared-memory tile visible to another partition.
+
+    handoff/stored: the write completes before the TDM operation starts.
+    unrelated/overwrite: the write may still be pending or occurs later,
+    so an additional barrier wait (release=True) is required.
+    """
+    stderr = _run_consan_subprocess("ws_tdm_completion", mode, release)
+    if release or mode in ("handoff", "stored"):
+        assert not stderr, stderr
+    else:
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("release", [False, True])
+def test_ws_tdm_partial_wait_overwrite(release):
+    """
+    One partition loads a tile with TDM, followed by two unrelated TDM loads.
+    Another partition waits for the first load and overwrites the tile.
+
+    In the first partition, wait(1) completes its own load of the tile, but not
+    the overwrite. Reading the tile is only safe if it also waits on a barrier
+    signaled after the overwrite.
+    """
+    stderr = _run_consan_subprocess("ws_tdm_partial_wait_overwrite", release)
+    if release:
+        assert not stderr, stderr
+    else:
+        assert "Buffer being accessed has outstanding writes" in stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_consan_tdm_cross_partition(FAILURE):
     """
     Two WS partitions both do TDM async load to the same shared memory buffer
-    (commit-tracked, no TDM barrier). FAILURE=True skips async_wait in ws_default
-    partition, leaving its commits outstanding; ws_1's check detects the
-    cross-partition race. FAILURE=False clears commits via async_wait first.
+    without a TDM barrier. FAILURE=True skips async_wait in ws_default, so its
+    load is still pending when ws_1 loads into the buffer. FAILURE=False waits
+    for the first load to complete.
     """
     stderr_str = _run_consan_subprocess("tdm_cross_partition_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding writes" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding writes' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"
@@ -767,8 +827,8 @@ def test_consan_tdm_cross_partition_load_store(FAILURE):
     stderr_str = _run_consan_subprocess("tdm_cross_partition_load_store_kernel", FAILURE)
 
     if FAILURE:
-        assert "Accessing buffer with pending access" in stderr_str, \
-            f"Expected 'Accessing buffer with pending access' in stderr, got:\n{stderr_str}"
+        assert "Buffer being accessed has outstanding writes" in stderr_str, \
+            f"Expected 'Buffer being accessed has outstanding writes' in stderr, got:\n{stderr_str}"
     else:
         assert "device assertion failed" not in stderr_str, \
             f"Unexpected ConSan violation in stderr:\n{stderr_str}"

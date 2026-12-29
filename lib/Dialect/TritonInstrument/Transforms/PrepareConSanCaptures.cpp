@@ -122,6 +122,7 @@ public:
     int totalCaptures = tti::estimateConSanCaptureCount(
         numActiveMemTypes, hasBarriers(mod), hasClusterBarriers,
         getNumCommitKinds(mod, *hooks),
+        tti::getMaxPendingTMAInstructions(mod, *hooks) > 0,
         hasSharedBuffers && hooks->needsAsyncProxyFenceTracking(mod),
         tti::hasDirectedHandoff(mod));
     int extraBytes = totalCaptures * tti::kCaptureSizeBytes;

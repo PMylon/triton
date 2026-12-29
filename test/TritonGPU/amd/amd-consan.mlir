@@ -573,11 +573,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %pred = arith.constant 1 : i32
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     // CHECK: tt.call @__triton_consan_verify_write_visibility
-    // CHECK: tt.call @__triton_consan_check_outstanding_commits_excl_self
     // CHECK: tt.call @__triton_consan_verify_read_visibility
-    // CHECK: tt.call @__triton_consan_check_outstanding_commits_excl_self
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_publish_write_visibility
     // CHECK-NOT: tt.call @__triton_consan_verify_and_update_barrier_state
     %1 = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     tt.return
@@ -599,9 +596,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
 
     // CHECK: tt.call @__triton_consan_verify_write_visibility
     // CHECK: tt.call @__triton_consan_check_outstanding_commits
-    // CHECK: tt.call @__triton_consan_check_outstanding_commits_excl_self
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_set_read_visibility
     amdg.async_tdm_copy_local_to_global %desc from %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> !tt.tensordesc<32x32xf32>
     tt.return
   }
@@ -618,13 +613,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %pred = arith.constant 1 : i32
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     // CHECK: tt.call @__triton_consan_verify_write_visibility
-    // CHECK: tt.call @__triton_consan_check_outstanding_commits_excl_self
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_publish_write_visibility
     %1 = amdg.async_tdm_copy_global_to_local %in_desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
-    // CHECK: tt.call @__triton_consan_check_outstanding_commits_excl_self
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_verify_write_visibility
+    // CHECK: tt.call @__triton_consan_set_read_visibility
     amdg.async_tdm_copy_local_to_global %out_desc from %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> !tt.tensordesc<32x32xf32>
     tt.return
   }
@@ -663,12 +655,37 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
 #smem = #ttg.shared_memory
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
-  // CHECK-LABEL: @async_tdm_wait
-  tt.func public @async_tdm_wait() {
-    %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+  // CHECK-LABEL: @tdm_wait_without_copies
+  tt.func public @tdm_wait_without_copies() {
+    %data = arith.constant dense<0.0> : tensor<32x32xf32, #blocked>
+    %buf = ttg.local_alloc %data {allocation.offset = 0 : i32} : (tensor<32x32xf32, #blocked>) -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    // CHECK: tt.call @__triton_consan_publish_write_visibility
+    // CHECK-NOT: tt.call @__triton_consan_publish_cta_visibility
+    // CHECK: amdg.async_tdm_intrinsic_wait
+    amdg.async_tdm_intrinsic_wait {count = 0 : i32}
+    // CHECK-NOT: tt.call @__triton_consan_publish_cta_visibility
+    // CHECK: tt.return
+    tt.return
+  }
+}
 
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    amdg.async_tdm_wait {num = 0 : i32}
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // CHECK-LABEL: @async_tdm_wait
+  tt.func public @async_tdm_wait(%desc: !tt.tensordesc<32x32xf32>) {
+    %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    %token = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+
+    // The TDM thread is 1, and its base thread is 0.
+    // CHECK: amdg.async_tdm_copy_global_to_local
+    // CHECK: %[[TDM:.*]] = arith.constant 2 : i64
+    // CHECK: %[[OBSERVERS:.*]] = arith.constant 3 : i64
+    // CHECK: tt.call @__triton_consan_publish_cta_visibility{{.*}}(%[[TDM]], %[[OBSERVERS]],
+    amdg.async_tdm_intrinsic_wait {count = 0 : i32}
 
     ttg.local_load %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #blocked>
     tt.return
@@ -681,14 +698,39 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
 #smem = #ttg.shared_memory
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // i8 ages saturate at 127, which must be larger than the wait count.
   // CHECK-LABEL: @async_tdm_intrinsic_wait
-  tt.func public @async_tdm_intrinsic_wait() {
+  tt.func public @async_tdm_intrinsic_wait(%desc: !tt.tensordesc<32x32xf32>) {
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    // CHECK-COUNT-2: tt.call @__triton_consan_commit_accesses{{.*}}xI8(
+    // CHECK: amdg.async_tdm_copy_global_to_local
+    %token = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
 
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    amdg.async_tdm_intrinsic_wait {"ttg.num_tdm_ops" = 2 : i64, count = 2 : i32}
+    // CHECK: %[[THREAD:.*]] = arith.constant 0 : i32
+    // CHECK: %[[PENDING:.*]] = arith.constant 126 : i32
+    // CHECK: tt.call @__triton_consan_publish_completed_tma{{.*}}, %[[THREAD]], %[[PENDING]])
+    amdg.async_tdm_intrinsic_wait {count = 126 : i32}
 
     ttg.local_load %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // A larger wait count needs wider ages.
+  // CHECK-LABEL: @async_tdm_intrinsic_wait_large_count
+  tt.func public @async_tdm_intrinsic_wait_large_count(%desc: !tt.tensordesc<32x32xf32>) {
+    %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    // CHECK-COUNT-2: tt.call @__triton_consan_commit_accesses{{.*}}xI16(
+    // CHECK: amdg.async_tdm_copy_global_to_local
+    %token = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    // CHECK: %[[PENDING:.*]] = arith.constant 127 : i32
+    // CHECK: tt.call @__triton_consan_publish_completed_tma{{.*}}, %[[PENDING]])
+    amdg.async_tdm_intrinsic_wait {count = 127 : i32}
     tt.return
   }
 }
@@ -728,10 +770,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
   // CHECK-NEXT: arith.andi %[[OLDER]], %{{.*}}
   // CHECK-LABEL: tt.func private @__triton_consan_commit_accesses
   // CHECK: %[[COMMITS:.*]] = tt.load
-  // CHECK: %[[PLUS_ONE:.*]] = arith.addi %[[COMMITS]], %{{.*}} : tensor<{{.*}}xi8
-  // CHECK: %[[MAX_AGE:.*]] = arith.constant dense<127> : tensor<{{.*}}xi8
-  // CHECK: %[[AT_MAX:.*]] = arith.cmpi eq, %[[COMMITS]], %[[MAX_AGE]]
-  // CHECK: %[[SATURATED:.*]] = arith.select %[[AT_MAX]], %[[COMMITS]], %[[PLUS_ONE]]
+  // CHECK: %[[LIMIT:.*]] = arith.constant dense<126> : tensor<{{.*}}xi8
+  // CHECK: %[[CLAMPED:.*]] = arith.minsi %[[COMMITS]], %[[LIMIT]]
+  // CHECK: %[[ONE:.*]] = arith.constant dense<1> : tensor<{{.*}}xi8
+  // CHECK: %[[SATURATED:.*]] = arith.addi %[[CLAMPED]], %[[ONE]]
   // CHECK: arith.select %{{.*}}, %[[SATURATED]], %[[COMMITS]]
   // CHECK-LABEL: @amdg_async_wait_count_bounds
   tt.func public @amdg_async_wait_count_bounds() {
@@ -798,14 +840,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 #smem = #ttg.shared_memory
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // CHECK: tt.func private @[[$LOCAL_CHECK:__triton_consan_verify_write_visibility[^(]+]](
+  // CHECK: %[[LOCAL_WRITES:.*]] = tt.load
+  // CHECK: arith.cmpi eq, %[[LOCAL_WRITES]],
+  // CHECK: %[[LOCAL_BIT:.*]] = arith.shli
+  // CHECK-NEXT: arith.andi %[[LOCAL_WRITES]], %[[LOCAL_BIT]]
+  // CHECK: tt.func private @[[$TDM_CHECK:__triton_consan_verify_write_visibility[^(]+]](
+  // CHECK: %[[WRITES:.*]] = tt.load
+  // CHECK: %[[ISSUER_WRITES:.*]] = arith.shli %[[WRITES]],
+  // CHECK-NEXT: %[[VISIBLE:.*]] = arith.ori %[[WRITES]], %[[ISSUER_WRITES]]
+  // CHECK-NEXT: arith.andi %[[VISIBLE]],
   // CHECK-LABEL: @tdm_load_no_barrier_wait
   tt.func public @tdm_load_no_barrier_wait(%desc: !tt.tensordesc<32x32xf32>) {
     %c0_i32 = arith.constant 0 : i32
     %pred = arith.constant 1 : i32
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    // CHECK: tt.call @[[$TDM_CHECK]](
     %1 = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    amdg.async_tdm_wait {num = 0 : i32}
+    // CHECK: tt.call @__triton_consan_publish_cta_visibility
+    amdg.async_tdm_intrinsic_wait {count = 0 : i32}
+    // CHECK: tt.call @[[$LOCAL_CHECK]](
     ttg.local_load %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #blocked>
     tt.return
   }
@@ -822,8 +876,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %c0_i32 = arith.constant 0 : i32
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     amdg.async_tdm_copy_local_to_global %desc from %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> !tt.tensordesc<32x32xf32>
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    amdg.async_tdm_wait {num = 0 : i32}
+    // CHECK: tt.call @__triton_consan_publish_cta_visibility
+    amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     ttg.local_load %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #blocked>
     tt.return
   }
@@ -842,8 +896,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %0 = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     %1 = amdg.async_tdm_copy_global_to_local %desc into %0 : !tt.tensordesc<32x32xf32> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     amdg.async_tdm_copy_local_to_global %desc from %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> !tt.tensordesc<32x32xf32>
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    amdg.async_tdm_wait {num = 0 : i32}
+    // CHECK: tt.call @__triton_consan_publish_cta_visibility
+    amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     ttg.local_load %0 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #blocked>
     tt.return
   }
@@ -1402,6 +1456,49 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.shar
 
 // -----
 
+// Waiting for the load allows both instructions of the subsequent gather
+// to remain pending. Track the ages of both the load's tile write and its
+// barrier access so the wait publishes both.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+#indices = #ttg.slice<{dim = 1, parent = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 16384 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK-LABEL: tt.func private @__triton_consan_commit_accesses{{.*}}_I2(
+  // CHECK: %[[LIMIT:.*]] = arith.constant dense<125> : tensor<{{.*}}xi8
+  // CHECK-NEXT: %[[CLAMPED:.*]] = arith.minsi %{{.*}}, %[[LIMIT]]
+  // CHECK-NEXT: %[[STEP:.*]] = arith.constant dense<2> : tensor<{{.*}}xi8
+  // CHECK-NEXT: arith.addi %[[CLAMPED]], %[[STEP]]
+  // CHECK-LABEL: @tdm_token_wait
+  // CHECK: tt.call @__triton_consan_publish_write_visibility
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%{{.*}}, %{{.*}}, %{{.*}}, %[[WRITE_AGES:[^)]+]])
+  // CHECK: tt.call @__triton_consan_set_read_visibility
+  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%{{.*}}, %{{.*}}, %{{.*}}, %[[READ_AGES:[^)]+]])
+  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}xI8(%{{.*}}, %{{.*}}, %[[READ_AGES]])
+  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}xI8(%{{.*}}, %{{.*}}, %[[WRITE_AGES]])
+  // CHECK: amdg.async_tdm_copy_global_to_local
+  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}_I2(%{{.*}}, %{{.*}}, %[[READ_AGES]])
+  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}_I2(%{{.*}}, %{{.*}}, %[[WRITE_AGES]])
+  // CHECK: amdg.async_tdm_gather
+  // CHECK: %[[THREAD:.*]] = arith.constant 0 : i32
+  // CHECK: %[[PENDING:.*]] = arith.constant 2 : i32
+  // CHECK: tt.call @__triton_consan_publish_completed_tma{{.*}}, %[[WRITE_AGES]], %[[READ_AGES]], %[[THREAD]], %[[PENDING]])
+  // CHECK: amdg.async_tdm_intrinsic_wait
+  tt.func public @tdm_token_wait(%desc: !tt.tensordesc<32x32xf16, #shared>, %gather_desc: !tt.tensordesc<64x32xf16, #shared>, %rows: tensor<64xi32, #indices>) {
+    %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    %gathered = ttg.local_alloc {allocation.offset = 4096 : i32} : () -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>
+    %bar = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    amdg.init_barrier %bar, 4 : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    %token = amdg.async_tdm_copy_global_to_local %desc into %tile, barrier = %bar : !tt.tensordesc<32x32xf16, #shared>, !ttg.memdesc<1xi64, #barrier, #smem, mutable> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
+    %gather = amdg.async_tdm_gather %gather_desc[%rows] to %gathered : tensor<64xi32, #indices>, !ttg.memdesc<64x32xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x32xf16, #shared>
+    %wait = amdg.async_tdm_intrinsic_wait %token {count = 2 : i32}
+    tt.return
+  }
+}
+
+// -----
+
 // A fused TDM load must track every physical destination independently.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -1411,12 +1508,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK: arith.constant dense<[true, false]> : tensor<2xi1
   // CHECK: tt.call @__triton_consan_verify_write_visibility
   // CHECK: tt.call @__triton_consan_verify_read_visibility
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit
+  // CHECK: tt.call @__triton_consan_publish_write_visibility
   // CHECK: arith.constant dense<[false, true]> : tensor<2xi1
   // CHECK: tt.call @__triton_consan_verify_write_visibility
   // CHECK: tt.call @__triton_consan_verify_read_visibility
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit
-  // CHECK: tt.call @__triton_consan_commit_accesses
+  // CHECK: tt.call @__triton_consan_publish_write_visibility
   // CHECK: amdg.async_tdm_fused_copy_global_to_local
   tt.func public @fused_tdm_tracks_all_destinations(%desc0: !tt.tensordesc<64x64xf16, #shared>, %desc1: !tt.tensordesc<64x64xf16, #shared>) {
     %first = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
@@ -1446,8 +1542,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-NOT: tt.call @__triton_consan_verify_barrier_can_init
   // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
   // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
-  // CHECK-NOT: tt.call @__triton_consan_commit_accesses
+  // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}(%[[HALF_MASK]], %[[HALF_PRED]],
   // CHECK: %[[FULL:.*]]:6 = amdg.extract_tensor_descriptor_fields %arg1
   // CHECK: %[[FULL_ZERO:.*]] = arith.constant 0 : i32
   // CHECK: %[[FULL_PRED:.*]] = arith.cmpi ne, %[[FULL]]#5, %[[FULL_ZERO]] : i32
@@ -1455,9 +1550,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK: tt.call @__triton_consan_verify_barrier_can_init{{.*}}(%{{[^,]+}}, %[[FULL_PRED]],
   // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
   // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
-  // CHECK: %[[COMMIT_PRED:.*]] = arith.constant true
-  // CHECK: tt.call @__triton_consan_commit_accesses{{.*}}(%{{[^,]+}}, %[[COMMIT_PRED]],
+  // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}(%[[FULL_MASK]], %[[FULL_PRED]],
   // CHECK: amdg.async_tdm_fused_copy_global_to_local
   tt.func public @fused_tdm_partial_same_destination(%half: !tt.tensordesc<16x32xf16, #shared>, %full: !tt.tensordesc<32x32xf16, #shared>) {
     %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
@@ -1485,7 +1578,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK: %[[HALF1:.*]] = arith.constant dense<[false, false, true, false]> : tensor<4xi1
   // CHECK: %[[ACTIVE1:.*]] = arith.andi %[[HALF1]],
   // CHECK: %[[WRITE_MASK:.*]] = arith.ori %[[FIRST]], %[[ACTIVE1]] :
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[WRITE_MASK]],
+  // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}(%[[WRITE_MASK]],
   // CHECK: amdg.async_tdm_copy_global_to_local
   // CHECK: %[[TILE0:.*]] = arith.constant dense<[true, true, false, false]> : tensor<4xi1
   // CHECK: %[[ACTIVE0:.*]] = arith.andi %[[TILE0]],
@@ -1518,7 +1611,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 5120 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
   // CHECK-LABEL: @tdm_partial_load_slice
   // CHECK: %[[WRITE_MASK:.*]] = arith.constant dense<[true, false]> : tensor<2xi1
-  // CHECK: tt.call @__triton_consan_stage_access_for_commit{{.*}}(%[[WRITE_MASK]],
+  // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}(%[[WRITE_MASK]],
   // CHECK: amdg.async_tdm_copy_global_to_local
   // CHECK: %[[READ_MASK:.*]] = arith.constant dense<[false, true]> : tensor<2xi1
   // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}(%[[READ_MASK]],
@@ -1829,28 +1922,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 
 // -----
 
-// TDM gather and scatter use the TDM commit class and transfer both their
-// outstanding writes and reads when the TDM wait completes.
+// A TDM gather writes to shared memory, and a TDM scatter reads from it. The
+// wait completes both.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
 #idx_parent = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65536 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
-  // CHECK-LABEL: @tdm_gather_scatter_track_commits
-  tt.func public @tdm_gather_scatter_track_commits(%desc: !tt.tensordesc<64x128xf16>, %rows: tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_parent}>>) {
+  // CHECK-LABEL: @tdm_gather_scatter_wait
+  tt.func public @tdm_gather_scatter_wait(%desc: !tt.tensordesc<64x128xf16>, %rows: tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_parent}>>) {
     %buffer = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<256x128xf16, #shared, #smem, mutable>
     %tdm_view = ttg.memdesc_subslice %buffer [0, 0] : !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable, 256x128>
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_publish_write_visibility
     // CHECK: amdg.async_tdm_gather
     %gather = amdg.async_tdm_gather %desc[%rows] to %tdm_view : tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_parent}>>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable, 256x128> -> !tt.tensordesc<64x128xf16>
-    // CHECK: tt.call @__triton_consan_stage_access_for_commit
-    // CHECK: tt.call @__triton_consan_commit_accesses
+    // CHECK: tt.call @__triton_consan_set_read_visibility
     // CHECK: amdg.async_tdm_scatter
     %scatter = amdg.async_tdm_scatter %desc[%rows] from %tdm_view : tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_parent}>>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable, 256x128> -> !tt.tensordesc<64x128xf16>
-    // CHECK: tt.call @__triton_consan_clear_outstanding_commits_transfer_both
-    // CHECK: amdg.async_tdm_wait
-    %wait = amdg.async_tdm_wait %scatter {num = 0 : i32}
+    // CHECK: tt.call @__triton_consan_publish_cta_visibility
+    // CHECK: amdg.async_tdm_intrinsic_wait
+    %wait = amdg.async_tdm_intrinsic_wait %scatter {count = 0 : i32}
     tt.return
   }
 }

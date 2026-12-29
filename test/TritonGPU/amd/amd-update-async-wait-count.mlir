@@ -663,7 +663,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Scatter with i16 indices: 4 instructions
     %token4 = amdg.async_tdm_scatter %tensorDesc[%row_indices_i16] from %memDesc : tensor<256xi16, #ttg.slice<{dim = 0, parent = #idx_i16_parent}>>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32}
     %w1 = amdg.async_tdm_wait %token4 {num = 0 : i32}
     // The full wait above retired all stores, including these older tokens.
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 4 : i32, may_complete_global_writes = false
@@ -876,7 +876,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Stores require All scope until a full wait completes them.
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     amdg.async_tdm_wait {num = 0 : i32}
     // The retired store no longer affects scope, even without a new load.
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
@@ -896,7 +896,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     %load = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Waiting on the load also completes earlier stores in the same queue.
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32}
     amdg.async_tdm_wait %load {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, may_complete_global_writes = false}
@@ -928,7 +928,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.async_wait %group {num = 0 : i32}
     // Draining ordinary copies must not discard the TDM store.
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -944,7 +944,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     } else {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
@@ -963,11 +963,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     scf.for %i = %c0 to %n step %c1 : i32 {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
       // The previous iteration's scatter reaches this wait.
-      // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+      // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       amdg.async_tdm_wait {num = 0 : i32}
       amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -991,7 +991,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       ttg.warp_return
     } : () -> ()
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -1008,7 +1008,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func private @completion_scope_callee(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) {
     %g = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait
-    // CHECK-SAME: {count = 0 : i32, ttg.num_tdm_ops
+    // CHECK-SAME: {count = 0 : i32}
     %tw = amdg.async_tdm_wait %g {num = 0 : i32}
     tt.return
   }

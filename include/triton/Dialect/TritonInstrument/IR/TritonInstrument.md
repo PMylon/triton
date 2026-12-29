@@ -7,7 +7,7 @@ to shared memory and tensor memory. The pass tracks visible read and write
 frontiers over analysis-selected buffer state lanes, models mbarrier
 synchronization, and models
 commit-count synchronization for asynchronous operations such as `cp.async`,
-WGMMA, TMA store, and AMD TDM copies.
+WGMMA, and NVIDIA TMA stores.
 
 The pass is target-hook based. The module target selects the hook
 implementation:
@@ -363,11 +363,7 @@ copy therefore does not make the copied data visible to its waiters.
 
 Before shared-memory reads and writes, ConSan checks target-defined outstanding
 commit kinds. The check inspects all CTA/state-lane rows selected by the
-access's exact overlap mask and can exclude the caller's own base-thread column
-for ordered commit kinds. That exclusion is used by targets whose operations
-complete in issue order within one ConSan logical partition, avoiding false
-positives for same-partition ordering while still checking cross-partition
-races.
+access's exact overlap mask.
 
 ## Target Coverage
 
@@ -434,9 +430,15 @@ AMD hooks additionally cover:
 - AMD barrier init and wait instrumentation.
 - AMD explicit barrier arrives, with arrive count scaled by warps and threads
   per warp.
-- Async TDM global-to-local and local-to-global copies. With a barrier, these
-  are modeled through barrier arrivals; without a barrier, they use `TmaStore`
-  commit counts and implicit commits.
+- Async TDM copies, gathers and scatters. Unlike NVIDIA TMA stores, they use
+  read and write visibility instead of commit counts, with or without a barrier.
+  Their descriptor predicates control both the memory accesses and the barrier
+  arrival.
+- TDM operations issued by a warp complete in order. ConSan models one TDM
+  thread per partition, so it cannot distinguish intra-warp from cross-warp
+  accesses within a partition. To avoid false positives, it applies this
+  in-issue ordering to all TDM operations within a partition, while still
+  detecting cross-partition races.
 - `amdg.async_copy_local_to_global` reads shared memory; ConSan tracks these
   reads using `AsyncCpRead` commit counts, which `ttg.async_commit_group`
   commits together with `AsyncCp`.
@@ -449,14 +451,15 @@ AMD hooks additionally cover:
   pending updates to the barrier. An `amdg.wait_barrier` on that barrier
   completes those updates and publishes the covered loads; `amdg.async_wait`
   does not complete the barrier updates.
-- TDM wait variants for `TmaStore` commit counts.
-- Ordered TDM commit kinds, using the self-column exclusion described above.
+- TDM waits. If a wait leaves instructions pending, ConSan uses the number of
+  TDM instructions issued after each access to skip those that may not be
+  complete. The number of instructions a wait can leave pending is computed by
+  `UpdateAsyncWaitCount`, which runs before ConSan.
 
 ## Implementation Notes
 
 - ConSan models one logical thread per warp-specialization partition, not every
-  hardware lane. Target hooks compensate for known ordered same-partition
-  commit flows where possible.
+  hardware lane.
 - Global-memory race checking is handled by the separate global sanitizer, not
   by ConSan.
 - The pass expects exactly one public entry point in the module. Non-entry

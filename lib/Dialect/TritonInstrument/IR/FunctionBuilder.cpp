@@ -3046,7 +3046,9 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
 void FunctionBuilder::createVerifyWriteVisibilityCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int thread,
     StringRef operandName, Value pred, MemType memType, Operation *insertPoint,
-    Value effectCTAs, std::optional<int> asyncIssuer) {
+    Value effectCTAs, std::optional<int> asyncIssuer,
+    bool includeIssuerVisibility) {
+  assert(!includeIssuerVisibility || auxData.threadLayout.isTMAThread(thread));
   if (auxData.writeVisibility[(int)memType].empty()) {
     return;
   }
@@ -3063,7 +3065,10 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
   AssertInfo assertInfo{message, b.getI1Type()};
   SmallVector<Value> args = {bufferMask, pred, threadVal, writeVisibilityVal,
                              effectCTAs};
+  int tmaThreadOffset = auxData.threadLayout.tmaThreadOffset;
   ManglingArgs specialization{writeVisibilityType};
+  if (includeIssuerVisibility)
+    specialization.append(uint64_t{1});
   RankedTensorType directedType;
   if (memType == MemType::SHARED_MEM && !auxData.directedVisibility.empty() &&
       (asyncIssuer || ttg::lookupNumCTAs(b) > 1)) {
@@ -3079,8 +3084,8 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
   }
   createCallToCachedFunction(
       b, "verify_write_visibility", args, assertInfo, specialization,
-      [writeVisibilityType, directedType](ImplicitLocOpBuilder &fb,
-                                          Block *entryBlock) {
+      [writeVisibilityType, directedType, includeIssuerVisibility,
+       tmaThreadOffset](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value bufferMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadVal = entryBlock->getArgument(2);
@@ -3106,6 +3111,13 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
             arith::ExtUIOp::create(fb, writeVisibilityType, bufferMask);
         Value bufferThreadBit =
             arith::ShLIOp::create(fb, bufferMaskExt, threadMask);
+        if (includeIssuerVisibility) {
+          Value offset = tti::createConstIntTensor(
+              fb, fb.getLoc(), tmaThreadOffset, writeVisibilityType);
+          writeVisibility = arith::OrIOp::create(
+              fb, writeVisibility,
+              arith::ShLIOp::create(fb, writeVisibility, offset));
+        }
         Value bufferHasVisibility =
             arith::AndIOp::create(fb, writeVisibility, bufferThreadBit);
         bufferHasVisibility = arith::CmpIOp::create(
@@ -3148,7 +3160,8 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
 void FunctionBuilder::createVerifyReadVisibilityCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int thread,
     StringRef operandName, Value pred, MemType memType, Operation *insertPoint,
-    Value effectCTAs) {
+    Value effectCTAs, bool includeIssuerVisibility) {
+  assert(!includeIssuerVisibility || auxData.threadLayout.isTMAThread(thread));
   if (auxData.readVisibility[(int)memType].empty()) {
     return;
   }
@@ -3165,9 +3178,14 @@ void FunctionBuilder::createVerifyReadVisibilityCall(
   AssertInfo assertInfo{message, b.getI1Type()};
   SmallVector<Value> args = {bufferMask, pred, threadVal, readVisibilityVal,
                              effectCTAs};
+  int tmaThreadOffset = auxData.threadLayout.tmaThreadOffset;
+  ManglingArgs specialization{readVisibilityType};
+  if (includeIssuerVisibility)
+    specialization.append(uint64_t{1});
   createCallToCachedFunction(
-      b, "verify_read_visibility", args, assertInfo, {readVisibilityType},
-      [readVisibilityType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      b, "verify_read_visibility", args, assertInfo, specialization,
+      [readVisibilityType, includeIssuerVisibility,
+       tmaThreadOffset](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value bufferMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadVal = entryBlock->getArgument(2);
@@ -3190,6 +3208,14 @@ void FunctionBuilder::createVerifyReadVisibilityCall(
         Value totalVisibility = reduce<arith::OrIOp>(fb, bufVisibility, {2, 3});
         Value threadColumnMask =
             createDimMask(fb, threadVal, readVisibilityType, /*dim=*/3);
+        if (includeIssuerVisibility) {
+          Value issuer = arith::SubIOp::create(
+              fb, threadVal,
+              arith::ConstantIntOp::create(fb, tmaThreadOffset, 32));
+          threadColumnMask = arith::OrIOp::create(
+              fb, threadColumnMask,
+              createDimMask(fb, issuer, readVisibilityType, /*dim=*/3));
+        }
         Value accessorVisibility = arith::SelectOp::create(
             fb, relationMask, bufVisibility, readVisibilityZero);
         accessorVisibility = arith::SelectOp::create(
@@ -3363,6 +3389,61 @@ void FunctionBuilder::createCopyReadVisibilityCall(ImplicitLocOpBuilder &b,
       });
 }
 
+// Make writes visible to sourceMask also visible to destMask in the current
+// CTA. If set, the [CTA, buffer] mask selects the buffers to update.
+static void publishWrites(ImplicitLocOpBuilder &fb, Value sourceMask,
+                          Value destMask, Value visibilityPtr,
+                          RankedTensorType visibilityType,
+                          Value buffers = nullptr) {
+  Value visibility = tti::createLoadScratchMemory(
+      fb, fb.getLoc(), visibilityPtr, visibilityType);
+  Value zero = tti::createConstIntTensor(fb, fb.getLoc(), 0, visibilityType);
+  auto elemType = cast<IntegerType>(visibilityType.getElementType());
+  Value sourceBits = triton::SplatOp::create(
+      fb, visibilityType, adjustIntegerWidth(fb, sourceMask, elemType));
+  Value destBits = triton::SplatOp::create(
+      fb, visibilityType, adjustIntegerWidth(fb, destMask, elemType));
+  Value selected = arith::CmpIOp::create(
+      fb, arith::CmpIPredicate::ne,
+      arith::AndIOp::create(fb, visibility, sourceBits), zero);
+  if (buffers)
+    selected = arith::AndIOp::create(
+        fb, selected, convertAndBroadcast(fb, buffers, {0, 1}, visibilityType));
+  Value published = arith::SelectOp::create(fb, selected, destBits, zero);
+  Value updated = arith::OrIOp::create(fb, visibility, published);
+  Value ctaMask =
+      createCTASetMask(fb, visibilityType, /*dim=*/2, createCurrentCTAMask(fb));
+  createMaskedStoreScratchMemory(fb, fb.getLoc(), visibilityPtr, updated,
+                                 visibilityType, ctaMask);
+}
+
+// Same as publishWrites, for tables with a column per observer thread, such as
+// read and proxy access visibility.
+static void publishObserverColumns(ImplicitLocOpBuilder &fb, Value sourceMask,
+                                   Value destMask, Value visibilityPtr,
+                                   RankedTensorType visibilityType,
+                                   Value buffers = nullptr) {
+  Value visibility = tti::createLoadScratchMemory(
+      fb, fb.getLoc(), visibilityPtr, visibilityType);
+  Value zero = tti::createConstIntTensor(fb, fb.getLoc(), 0, visibilityType);
+  Value sourceColumns =
+      createThreadColumnMask(fb, sourceMask, visibilityType, /*columnDim=*/3);
+  Value source = arith::SelectOp::create(fb, sourceColumns, visibility, zero);
+  source = reduce<arith::OrIOp>(fb, source, {3});
+  source = convertAndBroadcast(fb, source, {0, 1, 2, 4}, visibilityType);
+  Value selected =
+      createThreadColumnMask(fb, destMask, visibilityType, /*columnDim=*/3);
+  if (buffers)
+    selected = arith::AndIOp::create(
+        fb, selected, convertAndBroadcast(fb, buffers, {0, 1}, visibilityType));
+  Value published = arith::SelectOp::create(fb, selected, source, zero);
+  Value updated = arith::OrIOp::create(fb, visibility, published);
+  Value ctaMask =
+      createCTASetMask(fb, visibilityType, /*dim=*/2, createCurrentCTAMask(fb));
+  createMaskedStoreScratchMemory(fb, fb.getLoc(), visibilityPtr, updated,
+                                 visibilityType, ctaMask);
+}
+
 void FunctionBuilder::createPublishCTAVisibilityCall(ImplicitLocOpBuilder &b,
                                                      uint64_t sourceMask,
                                                      uint64_t destMask,
@@ -3394,62 +3475,86 @@ void FunctionBuilder::createPublishCTAVisibilityCall(ImplicitLocOpBuilder &b,
        proxyVisibilityType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value sourceMask = entryBlock->getArgument(0);
         Value destMask = entryBlock->getArgument(1);
-        Value writeVisibilityPtr = entryBlock->getArgument(2);
-        Value readVisibilityPtr = entryBlock->getArgument(3);
-        Value currentCTA = createCurrentCTAMask(fb);
-
-        Value writeVisibility = tti::createLoadScratchMemory(
-            fb, fb.getLoc(), writeVisibilityPtr, writeVisibilityType);
-        Value zeroWrites =
-            tti::createConstIntTensor(fb, fb.getLoc(), 0, writeVisibilityType);
-        auto writeElemType =
-            cast<IntegerType>(writeVisibilityType.getElementType());
-        Value sourceBits = triton::SplatOp::create(
-            fb, writeVisibilityType,
-            adjustIntegerWidth(fb, sourceMask, writeElemType));
-        Value destBits = triton::SplatOp::create(
-            fb, writeVisibilityType,
-            adjustIntegerWidth(fb, destMask, writeElemType));
-        Value sourceVisible = arith::CmpIOp::create(
-            fb, arith::CmpIPredicate::ne,
-            arith::AndIOp::create(fb, writeVisibility, sourceBits), zeroWrites);
-        Value publishedWrites =
-            arith::SelectOp::create(fb, sourceVisible, destBits, zeroWrites);
-        Value newWriteVisibility =
-            arith::OrIOp::create(fb, writeVisibility, publishedWrites);
-        Value writeCTAMask =
-            createCTASetMask(fb, writeVisibilityType, /*dim=*/2, currentCTA);
-        createMaskedStoreScratchMemory(fb, fb.getLoc(), writeVisibilityPtr,
-                                       newWriteVisibility, writeVisibilityType,
-                                       writeCTAMask);
-
-        auto publishObserverVisibility = [&](Value visibilityPtr,
-                                             RankedTensorType visibilityType) {
-          Value visibility = tti::createLoadScratchMemory(
-              fb, fb.getLoc(), visibilityPtr, visibilityType);
-          Value zero =
-              tti::createConstIntTensor(fb, fb.getLoc(), 0, visibilityType);
-          Value sourceColumns = createThreadColumnMask(
-              fb, sourceMask, visibilityType, /*columnDim=*/3);
-          Value source =
-              arith::SelectOp::create(fb, sourceColumns, visibility, zero);
-          source = reduce<arith::OrIOp>(fb, source, {3});
-          source =
-              convertAndBroadcast(fb, source, {0, 1, 2, 4}, visibilityType);
-          Value destColumns = createThreadColumnMask(
-              fb, destMask, visibilityType, /*columnDim=*/3);
-          Value published =
-              arith::SelectOp::create(fb, destColumns, source, zero);
-          Value updated = arith::OrIOp::create(fb, visibility, published);
-          Value ctaMask =
-              createCTASetMask(fb, visibilityType, /*dim=*/2, currentCTA);
-          createMaskedStoreScratchMemory(fb, fb.getLoc(), visibilityPtr,
-                                         updated, visibilityType, ctaMask);
-        };
-        publishObserverVisibility(readVisibilityPtr, readVisibilityType);
+        publishWrites(fb, sourceMask, destMask, entryBlock->getArgument(2),
+                      writeVisibilityType);
+        publishObserverColumns(fb, sourceMask, destMask,
+                               entryBlock->getArgument(3), readVisibilityType);
         if (proxyVisibilityType)
-          publishObserverVisibility(entryBlock->getArgument(4),
-                                    proxyVisibilityType);
+          publishObserverColumns(fb, sourceMask, destMask,
+                                 entryBlock->getArgument(4),
+                                 proxyVisibilityType);
+
+        triton::ReturnOp::create(fb);
+      });
+}
+
+void FunctionBuilder::createPublishCompletedTMACall(ImplicitLocOpBuilder &b,
+                                                    int issuer,
+                                                    uint64_t destMask,
+                                                    int pendingInstructions,
+                                                    Operation *insertPoint) {
+  int tmaThread = issuer + auxData.threadLayout.tmaThreadOffset;
+  assert(auxData.threadLayout.isTMAThread(tmaThread));
+  uint64_t sourceMask = 1ULL << tmaThread;
+  // Without pending instructions, everything the TMA thread sees is complete.
+  if (pendingInstructions == 0) {
+    createPublishCTAVisibilityCall(b, sourceMask, destMask, MemType::SHARED_MEM,
+                                   insertPoint);
+    return;
+  }
+
+  int memType = (int)MemType::SHARED_MEM;
+  if (auxData.writeVisibility[memType].empty())
+    return;
+
+  auto writeVis = auxData.writeVisibility[memType].at(insertPoint);
+  auto readVis = auxData.readVisibility[memType].at(insertPoint);
+  auto writeAges = auxData.tmaWriteAges.at(insertPoint);
+  auto readAges = auxData.tmaReadAges.at(insertPoint);
+  auto writeVisibilityType = cast<RankedTensorType>(writeVis.type);
+  auto readVisibilityType = cast<RankedTensorType>(readVis.type);
+  auto ageType = cast<RankedTensorType>(writeAges.type);
+  assert(ageType == readAges.type &&
+         pendingInstructions < getMaxCommitAge(ageType) &&
+         "ages must be able to exceed the wait count");
+  SmallVector<Value> args = {
+      arith::ConstantIntOp::create(b, sourceMask, 64),
+      arith::ConstantIntOp::create(b, destMask, 64),
+      writeVis.value,
+      readVis.value,
+      writeAges.value,
+      readAges.value,
+      arith::ConstantIntOp::create(b, issuer, 32),
+      arith::ConstantIntOp::create(b, pendingInstructions, 32)};
+  createCallToCachedFunction(
+      b, "publish_completed_tma", args,
+      /*assertInfo=*/std::nullopt,
+      {writeVisibilityType, readVisibilityType, ageType},
+      [writeVisibilityType, readVisibilityType,
+       ageType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+        Value sourceMask = entryBlock->getArgument(0);
+        Value destMask = entryBlock->getArgument(1);
+        Value issuer = entryBlock->getArgument(6);
+        Value pending =
+            adjustIntegerWidth(fb, entryBlock->getArgument(7),
+                               cast<IntegerType>(ageType.getElementType()));
+        // Select the buffers whose latest access by the issuer is complete.
+        auto getCompletedBuffers = [&](Value agesPtr) -> Value {
+          Value ages =
+              tti::createLoadScratchMemory(fb, fb.getLoc(), agesPtr, ageType);
+          Value completed = createCmpIntTensorScalar(fb, ages, pending,
+                                                     arith::CmpIPredicate::sgt);
+          completed = arith::AndIOp::create(
+              fb, completed, createDimMask(fb, issuer, ageType, /*dim=*/2));
+          return reduceLastDim<arith::OrIOp>(fb, completed);
+        };
+        Value completedWrites = getCompletedBuffers(entryBlock->getArgument(4));
+        Value completedReads = getCompletedBuffers(entryBlock->getArgument(5));
+        publishWrites(fb, sourceMask, destMask, entryBlock->getArgument(2),
+                      writeVisibilityType, completedWrites);
+        publishObserverColumns(fb, sourceMask, destMask,
+                               entryBlock->getArgument(3), readVisibilityType,
+                               completedReads);
 
         triton::ReturnOp::create(fb);
       });
@@ -4472,13 +4577,14 @@ void FunctionBuilder::createPublishClusterProxyAccessesCall(
 
 void FunctionBuilder::createStageAccessForCommitCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int thread, Value pred,
-    MemType /*memType*/, CommitKind::Kind commitKind, Operation *insertPoint) {
-  if (auxData.commits[commitKind].empty()) {
+    MemType /*memType*/, AuxDataMap::RegionToValueMap &table,
+    Operation *insertPoint) {
+  if (table.empty()) {
     return;
   }
   if (!pred)
     pred = arith::ConstantIntOp::create(b, 1, 1);
-  ValueType outstandingCommits = auxData.commits[commitKind].at(insertPoint);
+  ValueType outstandingCommits = table.at(insertPoint);
   auto commitsType = cast<RankedTensorType>(outstandingCommits.type);
   Value threadVal = arith::ConstantIntOp::create(b, thread, 32);
   SmallVector<Value> args = {bufferMask, pred, threadVal,
@@ -4517,23 +4623,28 @@ void FunctionBuilder::createStageAccessForCommitCall(
       });
 }
 
-void FunctionBuilder::createCommitAccessesCall(ImplicitLocOpBuilder &b,
-                                               int thread, Value pred,
-                                               CommitKind::Kind commitKind,
-                                               Operation *insertPoint) {
-  if (auxData.commits[commitKind].empty()) {
+void FunctionBuilder::createCommitAccessesCall(
+    ImplicitLocOpBuilder &b, int thread, Value pred,
+    AuxDataMap::RegionToValueMap &table, Operation *insertPoint,
+    int increment) {
+  if (table.empty()) {
     return;
   }
   if (!pred)
     pred = arith::ConstantIntOp::create(b, 1, 1);
-  ValueType outstandingCommits = auxData.commits[commitKind].at(insertPoint);
+  ValueType outstandingCommits = table.at(insertPoint);
   auto commitsType = cast<RankedTensorType>(outstandingCommits.type);
   Value threadVal = arith::ConstantIntOp::create(b, thread, 32);
   SmallVector<Value> args = {threadVal, pred, outstandingCommits.value};
+  int64_t maxAge = getMaxCommitAge(commitsType);
+  int64_t step = std::min<int64_t>(increment, maxAge);
+  ManglingArgs specializationArgs{commitsType};
+  if (step != 1)
+    specializationArgs.append(static_cast<uint64_t>(step));
   createCallToCachedFunction(
       b, "commit_accesses", args,
-      /*assertInfo=*/std::nullopt, {commitsType},
-      [commitsType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      /*assertInfo=*/std::nullopt, specializationArgs,
+      [commitsType, maxAge, step](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value threadVal = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value outstandingCommitsPtr = entryBlock->getArgument(2);
@@ -4557,15 +4668,14 @@ void FunctionBuilder::createCommitAccessesCall(ImplicitLocOpBuilder &b,
         auto commitsGtZero = createCmpIntTensorScalar(
             fb, commits, zero, arith::CmpIPredicate::sgt);
         commitsGtZero = arith::AndIOp::create(fb, commitsGtZero, threadMask);
-        Value commitsPlusOne = arith::AddIOp::create(fb, commits, ones);
-        Value maximum = tti::createConstIntTensor(
-            fb, fb.getLoc(), getMaxCommitAge(commitsType), commitsType);
-        Value saturated = arith::CmpIOp::create(fb, arith::CmpIPredicate::eq,
-                                                commits, maximum);
-        commitsPlusOne =
-            arith::SelectOp::create(fb, saturated, commits, commitsPlusOne);
-        commits =
-            arith::SelectOp::create(fb, commitsGtZero, commitsPlusOne, commits);
+        // Clamp before adding, so that the sum saturates without overflowing.
+        Value limit = tti::createConstIntTensor(fb, fb.getLoc(), maxAge - step,
+                                                commitsType);
+        Value clamped = arith::MinSIOp::create(fb, commits, limit);
+        Value advanced = arith::AddIOp::create(
+            fb, clamped,
+            tti::createConstIntTensor(fb, fb.getLoc(), step, commitsType));
+        commits = arith::SelectOp::create(fb, commitsGtZero, advanced, commits);
 
         auto commitsEqMinusOne = createCmpIntTensorScalar(
             fb, commits, minusOne, arith::CmpIPredicate::eq);
@@ -4598,16 +4708,6 @@ void FunctionBuilder::createClearOutstandingCommitsTransferReadsCall(
   createClearOutstandingCommitsTransferCall(
       b, thread, transferThreadMask, outstandingNum, pred, commitKind, memType,
       insertPoint, includeStaged, /*transferWrites=*/false,
-      /*transferReads=*/true);
-}
-
-void FunctionBuilder::createClearOutstandingCommitsTransferBothCall(
-    ImplicitLocOpBuilder &b, int thread, uint64_t transferThreadMask,
-    int outstandingNum, Value pred, CommitKind::Kind commitKind,
-    MemType memType, Operation *insertPoint, bool includeStaged) {
-  createClearOutstandingCommitsTransferCall(
-      b, thread, transferThreadMask, outstandingNum, pred, commitKind, memType,
-      insertPoint, includeStaged, /*transferWrites=*/true,
       /*transferReads=*/true);
 }
 
@@ -4801,8 +4901,7 @@ void FunctionBuilder::createClearOutstandingCommitsTransferCall(
 void FunctionBuilder::createCheckOutstandingCommitsCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int thread,
     StringRef pendingAccessType, Value pred, MemType /*memType*/,
-    CommitKind::Kind commitKind, Operation *insertPoint, Value effectCTAs,
-    bool excludeSelf) {
+    CommitKind::Kind commitKind, Operation *insertPoint, Value effectCTAs) {
   if (auxData.commits[commitKind].empty()) {
     return;
   }
@@ -4831,12 +4930,10 @@ void FunctionBuilder::createCheckOutstandingCommitsCall(
     args.push_back(visibility.value);
     specializationArgs.append(visibilityType);
   }
-  std::string funcName = excludeSelf ? "check_outstanding_commits_excl_self"
-                                     : "check_outstanding_commits";
   createCallToCachedFunction(
-      b, funcName, args, assertInfo, specializationArgs,
-      [commitsType, excludeSelf, retainCopies,
-       visibilityType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      b, "check_outstanding_commits", args, assertInfo, specializationArgs,
+      [commitsType, retainCopies, visibilityType](ImplicitLocOpBuilder &fb,
+                                                  Block *entryBlock) {
         Value checkMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadVal = entryBlock->getArgument(2);
@@ -4853,12 +4950,6 @@ void FunctionBuilder::createCheckOutstandingCommitsCall(
             tti::createConstIntTensor(fb, fb.getLoc(), 0, commitsType);
         Value selectedRows = arith::SelectOp::create(
             fb, checkMask, outstandingCommits, zeroTensor);
-        if (excludeSelf) {
-          Value threadColumnMask =
-              createDimMask(fb, threadVal, commitsType, /*dim=*/2);
-          selectedRows = arith::SelectOp::create(fb, threadColumnMask,
-                                                 zeroTensor, selectedRows);
-        }
         Value selectedEqZero = arith::CmpIOp::create(
             fb, arith::CmpIPredicate::eq, selectedRows, zeroTensor);
         if (retainCopies) {

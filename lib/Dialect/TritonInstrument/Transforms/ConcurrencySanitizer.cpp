@@ -1017,6 +1017,20 @@ private:
     }
   }
 
+  bool usesOrderedTMA() const {
+    return auxData.threadLayout.hasTMAThreads() && hooks.hasOrderedTMA();
+  }
+
+  uint64_t getAccessObserversMask(int thread) const {
+    const auto &layout = auxData.threadLayout;
+    uint64_t mask = getThreadPeersMask(thread, layout);
+    // Exclude the ordered TMA thread so that a TMA wait doesn't make
+    // the issuer's pending accesses visible.
+    if (thread < layout.numBaseThreads && usesOrderedTMA())
+      mask &= ~(1ULL << (thread + layout.tmaThreadOffset));
+    return mask;
+  }
+
   LogicalResult instrumentMemoryOperations(ImplicitLocOpBuilder &b,
                                            tti::FunctionBuilder &funcBuilder) {
     // The snapshot remains stable when report resolution or cluster
@@ -1029,8 +1043,8 @@ private:
             static_cast<bool>(op->getParentOfType<ttg::WarpSpecializeOp>());
         funcBuilder.createClusterBarrierRendezvousCall(
             b, auxData.getClusterBarrierSlot(op), baseThread,
-            getThreadPeersMask(baseThread, auxData.threadLayout),
-            partitionScoped, /*publishVisibility=*/stages.hasBarrier(), op);
+            getAccessObserversMask(baseThread), partitionScoped,
+            /*publishVisibility=*/stages.hasBarrier(), op);
       };
       b.setLoc(op->getLoc());
       b.setInsertionPoint(op);
@@ -1064,6 +1078,14 @@ private:
       b.setLoc(op->getLoc());
       if (auto fence = tti::getDirectedFence(op))
         funcBuilder.createDirectedFenceCall(b, baseThread, *fence, op);
+      // The barrier completes the issuer's earlier shared-memory accesses.
+      // The ordered TMA thread needs a visibility update.
+      if (auto barrier = dyn_cast<ttg::BarrierOp>(op);
+          barrier && barrier.hasLocal() && usesOrderedTMA())
+        funcBuilder.createPublishCTAVisibilityCall(
+            b, 1ULL << baseThread,
+            getThreadPeersMask(baseThread, auxData.threadLayout),
+            MemType::SHARED_MEM, op);
       if (auto info = hooks.getAsyncProxyFenceInfo(op)) {
         funcBuilder.createFenceProxyAccessesCall(
             b, baseThread, info->cluster, hooks.getIssuerCTAPred(b, op), op);
@@ -1127,39 +1149,39 @@ private:
       if (isa<ttg::AsyncCommitGroupOp>(op)) {
         for (CommitKind::Kind kind :
              {CommitKind::AsyncCp, CommitKind::AsyncCpRead})
-          funcBuilder.createCommitAccessesCall(b, thread, nullptr, kind, op);
+          funcBuilder.createCommitAccessesCall(b, thread, nullptr,
+                                               auxData.commits[kind], op);
       }
+      uint64_t observers = getThreadPeersMask(thread, auxData.threadLayout);
       if (auto wgmmaWaitOp = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
         funcBuilder.createClearOutstandingCommitsTransferReadsCall(
-            b, baseThread, getThreadPeersMask(thread, auxData.threadLayout),
-            wgmmaWaitOp.getPendings(), nullptr, CommitKind::Wgmma,
-            MemType::SHARED_MEM, op);
+            b, baseThread, observers, wgmmaWaitOp.getPendings(), nullptr,
+            CommitKind::Wgmma, MemType::SHARED_MEM, op);
+      }
+      if (usesOrderedTMA()) {
+        if (auto info = hooks.getTMAWaitInfo(op))
+          funcBuilder.createPublishCompletedTMACall(
+              b, baseThread, observers, info->pendingInstructions, op);
       }
       SmallVector<WaitOpInfo> waitInfos = hooks.getWaitOpInfo(op);
       for (const WaitOpInfo &info : waitInfos) {
-        if (info.transferWrites && info.transferReads) {
-          funcBuilder.createClearOutstandingCommitsTransferBothCall(
-              b, baseThread, getThreadPeersMask(thread, auxData.threadLayout),
-              info.pendingCount, nullptr, info.commitKind, MemType::SHARED_MEM,
-              op, info.includeStaged);
-        } else if (info.transferWrites) {
+        assert(!(info.transferWrites && info.transferReads) &&
+               "a commit kind tracks either reads or writes");
+        if (info.transferWrites) {
           funcBuilder.createClearOutstandingCommitsTransferWritesCall(
-              b, baseThread, getThreadPeersMask(thread, auxData.threadLayout),
-              info.pendingCount, nullptr, info.commitKind, MemType::SHARED_MEM,
-              op, info.includeStaged);
+              b, baseThread, observers, info.pendingCount, nullptr,
+              info.commitKind, MemType::SHARED_MEM, op, info.includeStaged);
         } else if (info.transferReads) {
           funcBuilder.createClearOutstandingCommitsTransferReadsCall(
-              b, baseThread, getThreadPeersMask(thread, auxData.threadLayout),
-              info.pendingCount, nullptr, info.commitKind, MemType::SHARED_MEM,
-              op, info.includeStaged);
+              b, baseThread, observers, info.pendingCount, nullptr,
+              info.commitKind, MemType::SHARED_MEM, op, info.includeStaged);
         }
       }
       auto asyncWaitOp = dyn_cast<ttg::AsyncWaitOp>(op);
       if (asyncWaitOp && waitInfos.empty()) {
         funcBuilder.createClearOutstandingCommitsTransferWritesCall(
-            b, baseThread, getThreadPeersMask(thread, auxData.threadLayout),
-            asyncWaitOp.getNum(), nullptr, CommitKind::AsyncCp,
-            MemType::SHARED_MEM, op);
+            b, baseThread, observers, asyncWaitOp.getNum(), nullptr,
+            CommitKind::AsyncCp, MemType::SHARED_MEM, op);
       }
       if (isa<ttg::WarpYieldOp, ttg::WarpReturnOp>(op) &&
           !auxData.activeMasks.empty()) {
@@ -1313,6 +1335,27 @@ private:
     Value issuerCTAPred = hooks.getIssuerCTAPred(b, op);
     pred = tti::maybeAnd(b, pred, issuerCTAPred);
     Value slots = funcBuilder.awaitReports(b, op, pred);
+    DenseMap<Value, Value> predicates;
+    auto getPredicate = [&](Value source) -> Value {
+      if (!source || source.getType().isInteger(1))
+        return source;
+      Value &predicate = predicates[source];
+      if (!predicate)
+        predicate = hooks.extractPredicate(b, source);
+      return predicate;
+    };
+    // Check accesses against both the ordered TMA thread's and its issuer's
+    // visibility without transferring visibility between them.
+    bool orderedTMA =
+        auxData.threadLayout.isTMAThread(thread) && usesOrderedTMA();
+    bool trackTMAAges = orderedTMA && auxData.hasTMAAges();
+    auto recordTMAAccess = [&](Value bufferMask, Value accessPred, RW rw) {
+      if (!trackTMAAges)
+        return;
+      funcBuilder.createStageAccessForCommitCall(
+          b, bufferMask, baseThread, accessPred, MemType::SHARED_MEM,
+          rw == RW::Write ? auxData.tmaWriteAges : auxData.tmaReadAges, op);
+    };
     Value defaultEffectCTAs;
     struct MaterializedEffect {
       Value bufferMask;
@@ -1508,7 +1551,8 @@ private:
     };
 
     for (const auto &effect : opInfo->operandEffects) {
-      Value effectPred = tti::maybeAnd(b, pred, hooks.getEffectPred(b, effect));
+      Value effectPred =
+          tti::maybeAnd(b, pred, getPredicate(effect.predicateSource));
       int effectThread = thread;
       if (effect.isTensorCoreARead && auxData.threadLayout.hasTCAReadThreads())
         effectThread = baseThread + auxData.threadLayout.tcAReadThreadOffset;
@@ -1547,10 +1591,10 @@ private:
           // barrier makes the writes visible to peer readers.
           addWriteChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                          effectThread, effect.operandName, effectCTAs,
-                         effect.sharedKind, opInfo->commitKind);
+                         effect.sharedKind, orderedTMA);
           addReadChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                         effectThread, effect.operandName, effectCTAs,
-                        opInfo->commitKind);
+                        orderedTMA);
         };
 
         if (materialized.barrierCTAs) {
@@ -1583,12 +1627,12 @@ private:
           // is writing to the same buffer.
           addWriteChecks(b, funcBuilder, op, bufferMask, effectPred, memType,
                          effectThread, effect.operandName, effectCTAs,
-                         effect.sharedKind, opInfo->commitKind);
+                         effect.sharedKind, orderedTMA);
           if (opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier) {
             funcBuilder.createSetReadVisibilityCall(
                 b, bufferMask, effectThread,
-                getThreadPeersMask(effectThread, auxData.threadLayout),
-                effectPred, memType, op, effectCTAs, materialized.bufferIndex);
+                getAccessObserversMask(effectThread), effectPred, memType, op,
+                effectCTAs, materialized.bufferIndex);
           }
         } else {
           materializedWrites.push_back(materialized);
@@ -1602,10 +1646,11 @@ private:
                 effect.sharedKind == ttg::SharedKind::Generic)
               writer = baseThread;
             funcBuilder.createPublishWriteVisibilityCall(
-                b, bufferMask, getThreadPeersMask(thread, auxData.threadLayout),
-                effectPred, memType, op, effectCTAs, writer);
+                b, bufferMask, getAccessObserversMask(thread), effectPred,
+                memType, op, effectCTAs, writer);
           }
         }
+        recordTMAAccess(bufferMask, effectPred, effect.rw);
         if (opInfo->trackingKind ==
             MemEffectsOpInfo::TrackingKind::CommitCount) {
           assert(memType == MemType::SHARED_MEM);
@@ -1614,15 +1659,16 @@ private:
             funcBuilder.createPublishWriteVisibilityCall(
                 b, bufferMask, /*threadMask=*/0, effectPred, memType, op,
                 effectCTAs);
-          funcBuilder.createStageAccessForCommitCall(b, bufferMask, baseThread,
-                                                     effectPred, memType,
-                                                     opInfo->commitKind, op);
+          funcBuilder.createStageAccessForCommitCall(
+              b, bufferMask, baseThread, effectPred, memType,
+              auxData.commits[opInfo->commitKind], op);
         }
       }
     }
     for (const auto &barrierInfo : opInfo->barriers) {
       Value barrier = barrierInfo.barrier;
-      Value combinedPred = tti::maybeAnd(b, barrierInfo.pred, pred);
+      Value combinedPred =
+          tti::maybeAnd(b, getPredicate(barrierInfo.predicateSource), pred);
       Value recipientCTAs =
           isa<ttng::AsyncSharedStoreOp>(op)
               ? getAsyncSharedStoreBarrierRecipientCTAs(
@@ -1649,9 +1695,10 @@ private:
         // barrier frontier; invalidation is a generic write and therefore must
         // observe it first.
         funcBuilder.createSetReadVisibilityCall(
-            b, completionBufferMask, thread,
-            getThreadPeersMask(thread, auxData.threadLayout), combinedPred,
-            MemType::SHARED_MEM, op, recipientCTAs, completion.bufferIndex);
+            b, completionBufferMask, thread, getAccessObserversMask(thread),
+            combinedPred, MemType::SHARED_MEM, op, recipientCTAs,
+            completion.bufferIndex);
+        recordTMAAccess(completionBufferMask, combinedPred, RW::Read);
       }
       if (barrierInfo.count == 0 && barrierInfo.txCount == 0)
         funcBuilder.createVerifyBarrierInitializedCall(b, barrier, combinedPred,
@@ -1720,11 +1767,20 @@ private:
             barrierInfo.txCount, slots);
       }
     }
+    if (trackTMAAges) {
+      assert(opInfo->numInstructions &&
+             "TMA age tracking requires an instruction count");
+      // Use pred rather than effectPred because an instruction with a false
+      // descriptor predicate is still issued and counts towards later waits.
+      for (auto *ages : {&auxData.tmaReadAges, &auxData.tmaWriteAges})
+        funcBuilder.createCommitAccessesCall(b, baseThread, pred, *ages, op,
+                                             *opInfo->numInstructions);
+    }
     if (opInfo->implicitCommit) {
       assert(opInfo->trackingKind ==
              MemEffectsOpInfo::TrackingKind::CommitCount);
-      funcBuilder.createCommitAccessesCall(b, baseThread, pred,
-                                           opInfo->commitKind, op);
+      funcBuilder.createCommitAccessesCall(
+          b, baseThread, pred, auxData.commits[opInfo->commitKind], op);
     }
     return success();
   }
@@ -1734,28 +1790,27 @@ private:
                       Value bufferMask, Value pred, MemType memType, int thread,
                       const std::string &operandName, Value effectCTAs,
                       std::optional<ttg::SharedKind> kind,
-                      CommitKind::Kind opCommitKind = CommitKind::None) {
+                      bool includeIssuerVisibility) {
     std::optional<int> asyncIssuer;
     if (memType == MemType::SHARED_MEM && kind == ttg::SharedKind::Async)
       asyncIssuer = getBaseThread(thread, auxData.threadLayout);
-    funcBuilder.createVerifyWriteVisibilityCall(b, bufferMask, thread,
-                                                operandName, pred, memType, op,
-                                                effectCTAs, asyncIssuer);
-    if (hooks.isTMAOp(op) && !hooks.isOrderedCommitKind(CommitKind::TmaStore)) {
+    funcBuilder.createVerifyWriteVisibilityCall(
+        b, bufferMask, thread, operandName, pred, memType, op, effectCTAs,
+        asyncIssuer, includeIssuerVisibility);
+    if (hooks.isTMAOp(op) && !usesOrderedTMA()) {
       funcBuilder.createVerifyWriteVisibilityCall(
           b, bufferMask, getBaseThread(thread, auxData.threadLayout),
-          operandName, pred, memType, op, effectCTAs, asyncIssuer);
+          operandName, pred, memType, op, effectCTAs, asyncIssuer,
+          /*includeIssuerVisibility=*/false);
     }
     // commit-num-based synchronization is only supported for shared memory
     if (memType == MemType::SHARED_MEM) {
       for (const auto &commitKindDesc :
            hooks.getOutstandingWriteCommitKinds()) {
-        bool excludeSelf = (opCommitKind == commitKindDesc.kind &&
-                            hooks.isOrderedCommitKind(opCommitKind));
         funcBuilder.createCheckOutstandingCommitsCall(
             b, bufferMask, getBaseThread(thread, auxData.threadLayout),
             commitKindDesc.operationDesc, pred, memType, commitKindDesc.kind,
-            op, effectCTAs, excludeSelf);
+            op, effectCTAs);
       }
     }
   }
@@ -1764,18 +1819,17 @@ private:
                      Operation *op, Value bufferMask, Value pred,
                      MemType memType, int thread,
                      const std::string &operandName, Value effectCTAs,
-                     CommitKind::Kind opCommitKind = CommitKind::None) {
+                     bool includeIssuerVisibility) {
     funcBuilder.createVerifyReadVisibilityCall(
-        b, bufferMask, thread, operandName, pred, memType, op, effectCTAs);
+        b, bufferMask, thread, operandName, pred, memType, op, effectCTAs,
+        includeIssuerVisibility);
     // commit-num-based synchronization is only supported for shared memory
     if (memType == MemType::SHARED_MEM) {
       for (const auto &commitKindDesc : hooks.getOutstandingReadCommitKinds()) {
-        bool excludeSelf = (opCommitKind == commitKindDesc.kind &&
-                            hooks.isOrderedCommitKind(opCommitKind));
         funcBuilder.createCheckOutstandingCommitsCall(
             b, bufferMask, getBaseThread(thread, auxData.threadLayout),
             commitKindDesc.operationDesc, pred, memType, commitKindDesc.kind,
-            op, effectCTAs, excludeSelf);
+            op, effectCTAs);
       }
     }
   }

@@ -15,6 +15,7 @@ using tti::BarrierInvalidateInfo;
 using tti::BarrierWaitInfo;
 using tti::CommitKindDesc;
 using tti::MemEffectsOpInfo;
+using tti::TMAWaitInfo;
 using tti::WaitOpInfo;
 
 namespace mlir {
@@ -58,12 +59,15 @@ public:
     return isa<ttag::AsyncCopyMbarrierArriveOp>(op);
   }
 
-  // TDM ops from the same warp complete in issue order. ConSan's thread model
-  // uses one logical TDM thread per WS partition, so the outstanding-commit
-  // check excludes the calling thread's own column to avoid intra-partition
-  // false positives while still detecting cross-partition races.
-  bool isOrderedCommitKind(tti::CommitKind::Kind kind) const override {
-    return kind == tti::CommitKind::TmaStore;
+  // TDM ops from the same warp complete in issue order.
+  bool hasOrderedTMA() const override { return true; }
+
+  std::optional<TMAWaitInfo> getTMAWaitInfo(Operation *op) const override {
+    // UpdateAsyncWaitCount runs before ConSan and converts every
+    // amdg.async_tdm_wait to this operation, which has the final count.
+    if (auto wait = dyn_cast<ttag::AsyncTDMIntrinsicWait>(op))
+      return TMAWaitInfo{static_cast<int>(wait.getCount())};
+    return std::nullopt;
   }
 
   std::optional<BarrierInitInfo>
@@ -108,21 +112,6 @@ public:
       }
       return {};
     }
-    if (auto tdmWaitOp = dyn_cast<ttag::AsyncTDMWait>(op)) {
-      return {WaitOpInfo{tti::CommitKind::TmaStore,
-                         static_cast<int>(tdmWaitOp.getNum()),
-                         /*transferWrites=*/true, /*transferReads=*/true}};
-    }
-    // AMD AsyncTDMIntrinsicWait: replaces AsyncTDMWait after
-    // UpdateAsyncWaitCount. Read the preserved TDM operation count.
-    if (auto tdmWaitOp = dyn_cast<ttag::AsyncTDMIntrinsicWait>(op)) {
-      if (auto attr =
-              tdmWaitOp->getAttrOfType<IntegerAttr>("ttg.num_tdm_ops")) {
-        return {WaitOpInfo{tti::CommitKind::TmaStore, (int)attr.getInt(),
-                           /*transferWrites=*/true, /*transferReads=*/true}};
-      }
-      return {};
-    }
     return {};
   }
 
@@ -131,14 +120,12 @@ public:
     return nullptr;
   }
 
-  Value getEffectPred(ImplicitLocOpBuilder &b,
-                      const MemEffectsOpInfo::Effects &effect) const override {
-    if (!effect.predicateSource)
-      return nullptr;
-    assert(isa<triton::TensorDescType>(effect.predicateSource.getType()) &&
+  Value extractPredicate(ImplicitLocOpBuilder &b,
+                         Value predicateSource) const override {
+    assert(isa<triton::TensorDescType>(predicateSource.getType()) &&
            "Expected a TDM descriptor as the predicate source");
     auto fields =
-        ttag::extractTDMDescriptorFields(b, b.getLoc(), effect.predicateSource);
+        ttag::extractTDMDescriptorFields(b, b.getLoc(), predicateSource);
     return arith::CmpIOp::create(b, arith::CmpIPredicate::ne, fields.predicate,
                                  arith::ConstantIntOp::create(b, 0, 32));
   }
@@ -178,6 +165,10 @@ public:
     bool isAsyncCopy = isAsyncStore || isa<ttag::BufferLoadToLocalOp>(op);
     if (isAsyncCopy || isTMAOp(op)) {
       MemEffectsOpInfo info = *ConSanTargetHooks::getMemEffectsOpInfo(op);
+      if (isTMAOp(op)) {
+        info.numInstructions = ttag::getNumTDMInstructions(op);
+        assert(*info.numInstructions > 0 && "unhandled TDM operation");
+      }
       if (auto load = dyn_cast<ttag::AsyncTDMCopyGlobalToLocalOp>(op)) {
         info.operandEffects.front().accessType =
             getTDMLoadAccessType(load.getDesc(), load.getResult());
@@ -197,15 +188,23 @@ public:
       Value barrier;
       if (auto barrierOp = dyn_cast<ttg::MBarrierOpInterface>(op))
         barrier = barrierOp.getBarrier();
-      if (barrier) {
-        info.trackingKind = MemEffectsOpInfo::TrackingKind::Barrier;
+      if (barrier)
         info.barriers.push_back({barrier, nullptr, ttg::lookupNumWarps(op)});
-      } else {
+
+      if (isAsyncCopy && !barrier) {
         info.trackingKind = MemEffectsOpInfo::TrackingKind::CommitCount;
-        info.commitKind = isAsyncStore  ? tti::CommitKind::AsyncCpRead
-                          : isAsyncCopy ? tti::CommitKind::AsyncCp
-                                        : tti::CommitKind::TmaStore;
-        info.implicitCommit = !isAsyncCopy;
+        info.commitKind = isAsyncStore ? tti::CommitKind::AsyncCpRead
+                                       : tti::CommitKind::AsyncCp;
+      } else {
+        // NOTE: TDM uses visibility tracking even without an explicit barrier.
+        info.trackingKind = MemEffectsOpInfo::TrackingKind::Barrier;
+      }
+      // Take into account the TDM descriptor's predicate.
+      if (auto tdm = dyn_cast<ttag::TDMOpInterface>(op)) {
+        for (auto &effect : info.operandEffects)
+          effect.predicateSource = tdm.getDesc();
+        for (auto &barrierInfo : info.barriers)
+          barrierInfo.predicateSource = tdm.getDesc();
       }
       return info;
     }
@@ -236,32 +235,25 @@ public:
   }
 
   SmallVector<CommitKindDesc> getOutstandingWriteCommitKinds() const override {
-    return {{tti::CommitKind::AsyncCp, "async_copy_global_to_shared"},
-            {tti::CommitKind::TmaStore, "async_tdm_global_to_shared"}};
+    return {{tti::CommitKind::AsyncCp, "async_copy_global_to_shared"}};
   }
 
   SmallVector<CommitKindDesc> getOutstandingReadCommitKinds() const override {
-    return {{tti::CommitKind::AsyncCpRead, "async_copy_shared_to_global"},
-            {tti::CommitKind::TmaStore, "async_tdm_shared_to_global"}};
+    return {{tti::CommitKind::AsyncCpRead, "async_copy_shared_to_global"}};
   }
 
   SmallVector<tti::CommitKind::Kind>
   getRequiredCommitKinds(ModuleOp module) const override {
     SmallVector<tti::CommitKind::Kind> kinds;
-    bool needsTdm = false;
     bool needsAsyncCp = false;
     bool needsAsyncCpRead = false;
     module.walk([&](Operation *op) {
-      needsTdm |= isTMAOp(op) ||
-                  isa<ttag::AsyncTDMWait, ttag::AsyncTDMIntrinsicWait>(op);
       needsAsyncCp |=
           isa<ttg::AsyncCopyGlobalToLocalOp, ttg::AsyncCommitGroupOp,
               ttg::AsyncWaitOp, ttag::BufferLoadToLocalOp, ttag::AsyncWaitOp>(
               op);
       needsAsyncCpRead |= isa<ttag::AsyncCopyLocalToGlobalOp>(op);
     });
-    if (needsTdm)
-      kinds.push_back(tti::CommitKind::TmaStore);
     if (needsAsyncCp)
       kinds.push_back(tti::CommitKind::AsyncCp);
     if (needsAsyncCpRead)
