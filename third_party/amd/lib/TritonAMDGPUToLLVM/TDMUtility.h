@@ -75,7 +75,8 @@ SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
 // `pred` arg, and leave the barrier-enable bit untouched.
 // Warps the layout leaves idle get a NULL descriptor (pred = 0). When
 // `barrierPtr` is set they get a NOP instead (tile_dim0 = 0, workgroup mask
-// cleared, pred kept), so every warp sends exactly one barrier arrive.
+// cleared, pred kept), so every warp of an enabled op sends exactly one barrier
+// arrive. A disabled op (user pred = 0) sends none.
 // `sharedLayout`: layout of the whole allocation, with one dimension per
 // descriptor dimension. Each warp starts at its tile origin in it; the
 // verifiers require each transfer region to be contiguous before padding.
@@ -99,7 +100,8 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
 // PartitionedSharedEncoding aligns warps to LDS partitions; without a hint
 // the op auto-splits into multiple instructions when warps don't cover all
 // pieces, while a hint guarantees single-instruction emission (verifier).
-// Only the last instruction carries `barrierPtr`, so each warp arrives once.
+// Only the last instruction carries `barrierPtr`, so each warp arrives once if
+// the op is enabled.
 // `warpUsedHint`: see TritonAMDGPUOps.td.
 void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
                       const LLVMTypeConverter *typeConverter,
@@ -157,8 +159,9 @@ size_t getTDMGatherScatterIntrinsicCount(RankedTensorType indicesType,
 //   whether indices are 32-bit or 16-bit, detect redundant warps (via
 //   getFreeVariableMasks), and compute per-warp LDS offsets.
 // Multiple TDM instructions are issued automatically if more rows are needed.
-// Only the last one carries `barrierPtr`; with a barrier, redundant warps get
-// a NOP on it rather than a NULL descriptor, so each warp arrives once.
+// Only the last instruction carries `barrierPtr`. For an enabled op with a
+// barrier, redundant warps use a NOP on that instruction so each warp arrives
+// once.
 LogicalResult emitTDMGatherScatter(
     RewriterBase &rewriter, Location loc,
     const LLVMTypeConverter *typeConverter, ArrayRef<Value> desc,

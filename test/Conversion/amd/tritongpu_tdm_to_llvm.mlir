@@ -1019,10 +1019,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK-DAG: %[[HI_MASK:.*]] = llvm.mlir.constant(-65536 : i32) : i32
     // CHECK-DAG: %[[LO_MASK:.*]] = llvm.mlir.constant(65535 : i32) : i32
     // CHECK-DAG: %[[FREE_MASK:.*]] = llvm.mlir.constant(4 : i32) : i32
-    // CHECK: %[[MASKED:.*]] = llvm.and %{{.*}}, %[[FREE_MASK]] : i32
-    // CHECK: %[[IS_ACTIVE:.*]] = llvm.icmp "eq" %[[MASKED]], %{{.*}} : i32
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32) : i32
+    // CHECK: llvm.ptrtoint %{{.*}} : !llvm.ptr<3> to i32
+    // CHECK-DAG: %[[USER_PRED:.*]] = llvm.extractelement %{{.*}}[%[[ZERO]] : i32] : vector<4xi32>
+    // CHECK-DAG: %[[MASKED:.*]] = llvm.and %{{.*}}, %[[FREE_MASK]] : i32
+    // CHECK: %[[IS_ACTIVE:.*]] = llvm.icmp "eq" %[[MASKED]], %[[ZERO]] : i32
     // CHECK-NOT: llvm.select %[[IS_ACTIVE]],
-    // CHECK: llvm.or %{{.*}}, %[[BAR_EN]] : i32
+    // CHECK: %[[ENABLED:.*]] = llvm.icmp "ne" %[[USER_PRED]], %[[ZERO]] : i32
+    // CHECK: %[[BAR_BIT:.*]] = llvm.select %[[ENABLED]], %[[BAR_EN]], %[[ZERO]] : i1, i32
+    // CHECK: llvm.or %{{.*}}, %[[BAR_BIT]] : i32
     // CHECK: %[[BAR_ADDR:.*]] = llvm.ptrtoint %{{.*}} : !llvm.ptr<3> to i32
     // CHECK: llvm.lshr %[[BAR_ADDR]],
     // CHECK: %[[G1_0_NOP:.*]] = llvm.and %[[G1_0:[^,]*]], %[[HI_MASK]] : i32
@@ -1085,11 +1090,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: %[[PRED:.*]] = llvm.select %[[IS_ACTIVE]], %[[USER_PRED]], %[[ZERO]] : i1, i32
   // CHECK: llvm.or %[[PRED]], %[[MODE]] : i32
   // CHECK: llvm.and %{{.*}}, %[[BAR_CLEAR]] : i32
-  // CHECK-NOT: llvm.or %{{.*}}, %[[BAR_EN]] : i32
+  // CHECK-NOT: %[[BAR_EN]]{{[ ,]}}
   // CHECK: "llvm.amdgcn.tensor.load.to.lds"
   // CHECK: llvm.or %[[USER_PRED]], %[[MODE]] : i32
   // CHECK-COUNT-2: llvm.select %[[IS_ACTIVE]],
-  // CHECK: llvm.or %{{.*}}, %[[BAR_EN]] : i32
+  // CHECK: %[[ENABLED:.*]] = llvm.icmp "ne" %[[USER_PRED]], %[[ZERO]] : i32
+  // CHECK: %[[BAR_BIT:.*]] = llvm.select %[[ENABLED]], %[[BAR_EN]], %[[ZERO]] : i1, i32
+  // CHECK: llvm.or %{{.*}}, %[[BAR_BIT]] : i32
   // CHECK: "llvm.amdgcn.tensor.load.to.lds"
   tt.func public @tdm_gather_multichunk_barrier(
     %tensorDesc: !tt.tensordesc<16x64xf16, #shared>,

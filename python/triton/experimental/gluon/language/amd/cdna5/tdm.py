@@ -189,7 +189,8 @@ def update_tensor_descriptor(desc: tensor_descriptor, add_offsets: List[ttgl.con
         set_bounds (List[int], optional): per-dim absolute rewrite of the
             descriptor's bounds.  Use to install OOB extent at a peel
             epilogue.
-        pred (int, optional): set the descriptor's predicate.
+        pred (int, optional): set the descriptor's predicate. If false, operations using the
+            descriptor copy no data and do not arrive on their ``mbarrier``.
         clamp_bounds (bool, optional): if True, also shrink the descriptor's
             bounds by ``add_offsets`` (``tensor_dim[i] = max(0, tensor_dim[i] - add_offsets[i])``)
             to derive the advanced tile's OOB extent. Requires ``add_offsets``;
@@ -273,7 +274,8 @@ def async_load(src: tensor_descriptor, offsets: List[ttgl.constexpr | ttgl.tenso
         offsets (List[int], optional): if given, the offsets from the base
             pointer used to position the descriptor before the load.
         dest (shared_memory_descriptor): the shared memory destination to store the loaded data.
-        pred (bool, optional): if given, predicate to enable or disable the load.
+        pred (bool, optional): if given, predicate to enable or disable the load. If false, no data
+            is copied and the load does not arrive on ``mbarrier``.
         mbarrier (shared_memory_descriptor, optional): The barrier object to signal "arrive" on.
         warp_used_hint (int, optional): Bitmask selecting the active warp
             subset for descriptor layout (bit ``n`` => warp ``n``).  Doesn't

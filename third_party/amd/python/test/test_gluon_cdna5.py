@@ -3531,9 +3531,9 @@ def test_runtime_tensor_copy_mbarrier(M, N, BLOCK_M, BLOCK_N, NUM_BUFFERS, NUM_W
     assert torch.equal(b_triton, a)
 
 
-# With an mbarrier, a TDM op arrives once per warp, including warps the copy leaves idle, so the tests below init
-# the barrier with num_warps. Loads are read right after mbarrier.wait without tdm.async_wait, so a missing arrival
-# hangs and an extra one shows up as stale data.
+# With an mbarrier, an enabled TDM op arrives once per warp, including warps the copy leaves idle, so the tests below
+# init the barrier with num_warps. Loads are read right after mbarrier.wait without tdm.async_wait, so a missing
+# arrival hangs and an extra one hangs or shows up as stale data.
 def _random_i32(shape):
     return torch.randint(0, 2**31 - 1, shape, dtype=torch.int32)
 
@@ -3712,6 +3712,67 @@ def test_tdm_gather_scatter_partitioned_mbarrier_count(op, num_groups, indices_p
         ref = torch.zeros((M, BLOCK_N), dtype=torch.int32)
         ref[indices.long()] = inp
     assert torch.equal(out.cpu(), ref)
+
+
+@gluon.jit(do_not_specialize=["enabled"])
+def _tdm_disabled_mbarrier_kernel(inp_ptr, out_ptr, skipped_ptr, idx_ptr, enabled, M, BLOCK_M: ttgl.constexpr,
+                                  BLOCK_N: ttgl.constexpr, NUM_ITERS: ttgl.constexpr, IS_GATHER: ttgl.constexpr,
+                                  WARP_USED_HINT: ttgl.constexpr, IDX_LAYOUT: ttgl.constexpr):
+    num_warps: ttgl.constexpr = ttgl.num_warps()
+    SHARED_LAYOUT: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+    REG_LAYOUT: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [4, 8], [num_warps, 1], [1, 0])
+
+    desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=inp_ptr, shape=(M, BLOCK_N), strides=(BLOCK_N, 1),
+                                                     block_shape=(BLOCK_M, BLOCK_N), layout=SHARED_LAYOUT)
+    smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    skipped_smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = ttgl.allocate_shared_memory(ttgl.int64, [1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
+    ttgl.amd.cdna5.mbarrier.init(bar, count=num_warps)
+
+    idx_offs = ttgl.arange(0, BLOCK_M, layout=IDX_LAYOUT)
+    offs_m = ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(1, REG_LAYOUT))
+    offs_n = ttgl.arange(0, BLOCK_N, layout=ttgl.SliceLayout(0, REG_LAYOUT))
+    for i in range(NUM_ITERS):
+        skipped_smem.store(ttgl.full([BLOCK_M, BLOCK_N], -1, ttgl.int32, REG_LAYOUT))
+        if IS_GATHER:
+            rows = ttgl.load(idx_ptr + i * BLOCK_M + idx_offs)
+            skipped_desc = ttgl.amd.cdna5.tdm.update_tensor_descriptor(desc, pred=enabled != 0)
+            ttgl.amd.cdna5.tdm.async_gather(skipped_desc, rows, skipped_smem, mbarrier=bar)
+            ttgl.amd.cdna5.tdm.async_gather(desc, rows, smem, mbarrier=bar)
+        else:
+            offsets = [i * BLOCK_M, 0]
+            ttgl.amd.cdna5.tdm.async_load(desc, offsets, skipped_smem, pred=enabled != 0, mbarrier=bar,
+                                          warp_used_hint=WARP_USED_HINT)
+            ttgl.amd.cdna5.tdm.async_load(desc, offsets, smem, mbarrier=bar, warp_used_hint=WARP_USED_HINT)
+        ttgl.amd.cdna5.mbarrier.wait(bar, i % 2)
+        out_offs = (i * BLOCK_M + offs_m)[:, None] * BLOCK_N + offs_n[None, :]
+        ttgl.store(out_ptr + out_offs, smem.load(REG_LAYOUT))
+        ttgl.store(skipped_ptr + out_offs, skipped_smem.load(REG_LAYOUT))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("op, warp_used_hint", [
+    pytest.param("load", None, id="load"),
+    pytest.param("load", 0b0001, id="load_idle_warps"),
+    pytest.param("gather", None, id="gather"),
+])
+def test_tdm_mbarrier_disabled_op(op, warp_used_hint):
+    BLOCK_M, BLOCK_N = 32, 64
+    NUM_ITERS = 5
+    M = NUM_ITERS * BLOCK_M
+    # Two redundant warps and two chunks of eight int32 indices per warp.
+    idx_layout = ttgl.SliceLayout(1, ttgl.BlockedLayout([16, 1], [1, 32], [2, 2], [1, 0]))
+    torch.manual_seed(42)
+    inp = _random_i32((M, BLOCK_N))
+    indices = torch.randperm(M).to(torch.int32)
+    out = torch.zeros_like(inp).cuda()
+    skipped = torch.zeros_like(inp).cuda()
+
+    _tdm_disabled_mbarrier_kernel[(1, )](inp.cuda(), out, skipped, indices.cuda(), 0, M, BLOCK_M, BLOCK_N, NUM_ITERS,
+                                         op == "gather", warp_used_hint, idx_layout, num_warps=4)
+
+    assert torch.equal(out.cpu(), inp[indices.long()] if op == "gather" else inp)
+    assert torch.equal(skipped.cpu(), torch.full_like(inp, -1))
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")

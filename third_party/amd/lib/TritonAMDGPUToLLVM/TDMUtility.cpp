@@ -60,10 +60,16 @@ void advanceGlobalAddr(RewriterBase &rewriter, TritonLLVMOpBuilder &b,
   group0 = b.bitcast(g0AsI64, v4i32);
 }
 
-// Enable the atomic barrier in group1: set atomic_barrier_enable (dword 0, bit
-// 18) and the barrier's 8-byte-aligned LDS address >> 3 (dword 1, [15:0]).
-void setTDMBarrier(TritonLLVMOpBuilder &b, Value &group1, Value barrierPtr) {
-  Value g1_0 = b.or_(vecGet(b, group1, 0), b.i32_val(1 << 18));
+// Configure the atomic barrier in group1: set
+// atomic_barrier_enable (dword 0, bit 18) and the barrier's 8-byte-aligned LDS
+// address >> 3 (dword 1, [15:0]).
+// Set the enable bit only when `userPred` is nonzero, since a NULL
+// descriptor can still signal the barrier.
+void setTDMBarrier(TritonLLVMOpBuilder &b, Value &group1, Value barrierPtr,
+                   Value userPred) {
+  Value isEnabled = b.icmp_ne(userPred, b.i32_val(0));
+  Value enableBit = b.select(isEnabled, b.i32_val(1 << 18), b.i32_val(0));
+  Value g1_0 = b.or_(vecGet(b, group1, 0), enableBit);
   Value g1_1 =
       b.or_(vecGet(b, group1, 1),
             b.and_(b.lshr(b.ptrtoint(b.builder->getI32Type(), barrierPtr),
@@ -75,8 +81,8 @@ void setTDMBarrier(TritonLLVMOpBuilder &b, Value &group1, Value barrierPtr) {
 
 // For warps where `isWarpActive` is false, turn the descriptor into a NOP by
 // zeroing tile_dim0 (group1 dword 3, [31:16]) and the workgroup mask (group1
-// dword 0, [15:0]). Unlike a NULL descriptor (pred = 0), a NOP still sends its
-// atomic barrier arrive, in order behind the warp's earlier tensor ops.
+// dword 0, [15:0]). A NOP copies no data but still sends its atomic barrier
+// arrive, in order behind the warp's earlier tensor ops.
 void predicateTDMViaTileDim0(TritonLLVMOpBuilder &b, Value &group1,
                              Value isWarpActive) {
   Value g1_0 = vecGet(b, group1, 0);
@@ -935,7 +941,7 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
   }
   group1 = vecSet(b, group1, 0, g1_0);
   if (barrierPtr)
-    setTDMBarrier(b, group1, barrierPtr);
+    setTDMBarrier(b, group1, barrierPtr, pred);
 
   // Re-encode tile_dim0..4 against the caller's `warpsPerCTA`
   // (createTDMDescriptor assumed all numWarps).  Bit positions match the
@@ -1456,7 +1462,7 @@ LogicalResult emitTDMGatherScatter(
                          b.i32_val(getGatherScatterModeBits(use32BitIndices))));
         predicateTDMViaTileDim0(b, g1, isActive);
       }
-      setTDMBarrier(b, g1, barrierPtr);
+      setTDMBarrier(b, g1, barrierPtr, userPred);
     }
 
     auto v8i32Ty = VectorType::get(8, rewriter.getI32Type());

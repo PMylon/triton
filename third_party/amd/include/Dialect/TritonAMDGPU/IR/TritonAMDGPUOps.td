@@ -1088,7 +1088,8 @@ def AsyncTDMCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_copy_global_to_local",
     (global offset, bounds, pred); this op applies only the per-warp distribution
     and inherits `pred` from the descriptor.
     The operation can also take an optional 64bit LDS barrier address, in which case
-    it sends an "LDS atomic arrive" to signal its completion.
+    it sends an "LDS atomic arrive" to signal its completion. If the descriptor's
+    predicate is 0, it copies no data and does not arrive.
 
     `warp_used_hint` is an optional i32 bitmask performance hint for
     partial TDM copy: bit `n` (LSB = warp 0) means warp `n` carries a
@@ -1216,7 +1217,8 @@ def AsyncTDMCopyLocalToGlobalOp : TT_AMDGPU_Op<"async_tdm_copy_local_to_global",
     The descriptor must be positioned beforehand by
     amdg.update_tensor_descriptor; this op applies only the per-warp distribution.
     The operation can also take an optional 64bit LDS barrier address, in which case
-    it sends an "LDS atomic arrive" to signal its completion.
+    it sends an "LDS atomic arrive" to signal its completion. If the descriptor's
+    predicate is 0, it copies no data and does not arrive.
     `cachePolicy` and `scope` set the cache hints and coherence scope of the
     access like they do for buffer ops; they can't be combined with a
     non-default `cache` modifier, which implies its own scope.
