@@ -1604,6 +1604,29 @@ def tdm_wait_count():
         torch.testing.assert_close(output, torch.cat((source, torch.full_like(source, -5))))
 
 
+def tdm_idle_warps_barrier():
+
+    @gluon.jit
+    def kernel(source, output):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        tile_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+        desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=source, shape=(32, 32), strides=(32, 1),
+                                                         block_shape=(32, 32), layout=tile_layout)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [32, 32], tile_layout)
+        bar = ttgl.allocate_shared_memory(ttgl.int64, [1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
+        ttgl.amd.cdna5.mbarrier.init(bar, count=ttgl.num_warps())
+        ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], tile, mbarrier=bar, warp_used_hint=0b0001)
+        ttgl.amd.cdna5.mbarrier.wait(bar, phase=0)
+        rows = ttgl.arange(0, 32, ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, ttgl.SliceLayout(0, layout))[None, :]
+        ttgl.store(output + rows * 32 + cols, tile.load(layout))
+
+    source = torch.arange(1, 1025, dtype=torch.int32, device="cuda")
+    output = torch.empty_like(source)
+    kernel[(1, )](source, output, num_warps=4)
+    torch.testing.assert_close(output, source)
+
+
 def ws_tdm_completion():
     mode, release = sys.argv[2], sys.argv[3] == "True"
 
@@ -1925,6 +1948,7 @@ if __name__ == "__main__":
     tests["tdm_partial_load"] = tdm_partial_load
     tests["ws_tdm_partial_load"] = ws_tdm_partial_load
     tests["tdm_wait_count"] = tdm_wait_count
+    tests["tdm_idle_warps_barrier"] = tdm_idle_warps_barrier
     tests["ws_tdm_completion"] = ws_tdm_completion
     tests["ws_tdm_partial_wait_overwrite"] = ws_tdm_partial_wait_overwrite
     tests["async_copy_mbarrier_completion"] = async_copy_mbarrier_completion

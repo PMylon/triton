@@ -750,6 +750,16 @@ def test_tdm_wait_count(mode):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+def test_tdm_idle_warps_barrier():
+    """
+    An enabled TDM load signals its mbarrier once per warp, including warps
+    that load no data. Here only one of the four warps loads the tile.
+    """
+    stderr = _run_consan_subprocess("tdm_idle_warps_barrier")
+    assert not stderr, stderr
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize(
     ("mode", "release"),
     [
